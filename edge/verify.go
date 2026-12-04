@@ -9,7 +9,7 @@ import (
 	"slices"
 	"time"
 
-	"github.com/hanzoai/authz"
+	"hanzo.ai/authz"
 )
 
 // ErrNoToken reports that no credential was present. It is distinct from an

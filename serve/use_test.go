@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hanzoai/authz/serve"
+	"hanzo.ai/authz/serve"
 	luxlog "github.com/luxfi/log"
-	"github.com/zap-proto/zip"
+	"zap-proto.io/zip"
 )
 
 func mounted(t *testing.T) *zip.App {

@@ -15,8 +15,8 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/hanzoai/authz"
-	"github.com/hanzoai/authz/edge"
+	"hanzo.ai/authz"
+	"hanzo.ai/authz/edge"
 )
 
 // serveJWKS publishes a key set and reports how many times it was fetched.

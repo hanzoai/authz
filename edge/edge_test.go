@@ -5,9 +5,9 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/hanzoai/authz"
-	"github.com/hanzoai/authz/edge"
-	"github.com/zap-proto/zip"
+	"hanzo.ai/authz"
+	"hanzo.ai/authz/edge"
+	"zap-proto.io/zip"
 )
 
 // req builds a zip request context — the surface the fleet actually serves on, so

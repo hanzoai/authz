@@ -17,9 +17,9 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/hanzoai/authz"
+	"hanzo.ai/authz"
 	luxlog "github.com/luxfi/log"
-	"github.com/zap-proto/zip"
+	"zap-proto.io/zip"
 )
 
 // Mount registers /v1/authz/* on the shared cloud app (HIP-0106).
