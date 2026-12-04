@@ -23,7 +23,7 @@ import (
 	"encoding/base64"
 	"strings"
 
-	"github.com/hanzoai/authz"
+	"hanzo.ai/authz"
 )
 
 // Headers is the header set an edge rewrites. It is the smallest surface the rules

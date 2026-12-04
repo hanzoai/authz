@@ -5,8 +5,8 @@ import (
 	"net/http"
 	"testing"
 
-	"github.com/hanzoai/authz"
-	"github.com/hanzoai/authz/edge"
+	"hanzo.ai/authz"
+	"hanzo.ai/authz/edge"
 )
 
 // net/http's own header type satisfies edge.Headers with NO adapter — the reason
