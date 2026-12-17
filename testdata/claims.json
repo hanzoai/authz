@@ -10,9 +10,9 @@
     "org     the tenant the bearer acts in: the first entry of `orgs`, empty for none. Claims.Home.",
     "program IAM signed `type: application` (client_credentials). Claims.Program.",
     "person  a human: not a program, and a non-empty membership set. !Claims.Machine.",
-    "superadmin  person AND org == \"admin\" AND kid == superadmin_kid. What the datastore grants.",
-    "sudo    what Claims.Sudo answers: a person whose org is \"admin\", any key. A membership of",
-    "        \"admin\" after the first entry is not it.",
+    "superadmin  sudo AND kid == superadmin_kid. What the datastore grants.",
+    "sudo    what Claims.Sudo answers: a person whose org is \"admin\" AND whose role there is admin or",
+    "        owner, any key. A member of \"admin\", or a membership of it after the first entry, is not it.",
     "",
     "The two readers agree on who holds platform authority and differ only in the signing key:",
     "the datastore also requires the admin org's own (superadmin implies sudo, never the reverse)."
@@ -60,6 +60,12 @@
       "kid": "cert-admin",
       "claims": {"sub": "admin/z", "owner": "admin", "orgs": [{"org": "admin", "role": "owner"}]},
       "org": "admin", "program": false, "person": true, "superadmin": true, "sudo": true
+    },
+    {
+      "name": "person provisioned in the admin org without its admin role is no SuperAdmin",
+      "kid": "cert-admin",
+      "claims": {"sub": "admin/ops", "owner": "admin", "orgs": [{"org": "admin", "role": "member"}]},
+      "org": "admin", "program": false, "person": true, "superadmin": false, "sudo": false
     },
     {
       "name": "home org admin signed with another org's key is not SuperAdmin",

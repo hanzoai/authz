@@ -250,16 +250,20 @@ func (c *Claims) Program() bool {
 }
 
 // Sudo reports platform authority — SuperAdmin: a PERSON whose own org is the
-// reserved admin org. It is the only cross-tenant scope, and the one predicate
-// every reader of a token asks, so platform authority cannot mean two things in
-// two places.
+// reserved admin org AND who holds that org's admin role. It is the only
+// cross-tenant scope, and the one predicate every reader of a token asks, so
+// platform authority cannot mean two things in two places.
 //
 // The person's own org is [Claims.Home], the first entry of the signed `orgs`
-// set: IAM opens that set with the org its user row lives in
-// (store.MemberOrgRefs), and IAM decides SuperAdmin on that same row
-// (schema.User.SuperAdmin). So a token reads the way the row it was minted from
-// reads. It is never the `owner` claim, which is the org of whichever
-// application minted the token.
+// set: IAM opens that set with the org its user row lives in and the role the
+// row holds there (store.MemberOrgRefs: admin for a row with IsAdmin, member for
+// any other), and IAM decides SuperAdmin on that same row
+// (schema.User.SuperAdmin: owner is the admin org AND IsAdmin). So a token reads
+// the way the row it was minted from reads: a person provisioned in the admin org
+// who is not its admin arrives as {admin, member} and holds no platform
+// authority, and a demoted SuperAdmin loses it in every reader at once. It is
+// never the `owner` claim, which is the org of whichever application minted the
+// token.
 //
 // A MEMBERSHIP of the admin org held from anywhere else is not platform
 // authority. Platform authority goes to named people provisioned IN the admin
@@ -276,7 +280,7 @@ func (c *Claims) Program() bool {
 // case or space would make an org someone can self-serve ("Admin", "admin ") the
 // reserved one, which is the whole escalation in a single strings call.
 func (c *Claims) Sudo() bool {
-	return c != nil && !c.Machine() && c.Home() == AdminOrg
+	return c != nil && !c.Machine() && c.Home() == AdminOrg && c.Orgs[0].Role.Admits(Write)
 }
 
 // opens reports whether membership m opens its org to these claims. Every

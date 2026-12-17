@@ -212,3 +212,35 @@ func TestTokenTypeIsNotTheKindOfSubject(t *testing.T) {
 		t.Fatal("the predicate read tokenType instead of type — the exact bug this replaces")
 	}
 }
+
+// A person provisioned in the admin org WITHOUT the org's admin role is not a
+// SuperAdmin. IAM decides SuperAdmin on the user row (Owner == admin AND IsAdmin)
+// and mints that person's home membership as {admin, member}; a reader that asks
+// only for the home org would admit them, so a demoted SuperAdmin would keep
+// platform authority wherever this package answers. The role is part of the one
+// predicate.
+func TestAdminOrgMemberHoldsNoSudo(t *testing.T) {
+	for _, role := range []Role{Member, "", "viewer"} {
+		c := &Claims{Owner: AdminOrg, PreferredUsername: "ops", Orgs: []Membership{{Org: AdminOrg, Role: role}}}
+		c.Subject = "uuid-ops"
+		if c.Machine() {
+			t.Fatalf("role %q: a person is misread as a machine", role)
+		}
+		if c.Sudo() {
+			t.Errorf("role %q: a non-admin member of the admin org holds platform sudo", role)
+		}
+		if org, switched := c.EffectiveOrg("victim"); switched && org == "victim" {
+			t.Errorf("role %q: acted in another tenant", role)
+		}
+		if pp := c.Principal(); pp.Sudo {
+			t.Errorf("role %q: the principal projection carries Sudo", role)
+		}
+	}
+	for _, role := range []Role{Admin, Owner, " Admin "} {
+		c := &Claims{Orgs: []Membership{{Org: AdminOrg, Role: role}}}
+		c.Subject = "uuid-z"
+		if !c.Sudo() {
+			t.Errorf("role %q: a SuperAdmin lost platform sudo", role)
+		}
+	}
+}

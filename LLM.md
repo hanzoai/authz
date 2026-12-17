@@ -22,8 +22,11 @@ See the org-level `LLM.md` at `/Users/a/work/hanzo/hanzoai/LLM.md` for the full 
 
 `Claims.Sudo` is SuperAdmin: a person (`!Machine()`) whose own org, `Home()` —
 the first entry of `orgs`, which IAM opens with the org its user row lives in —
-is `AdminOrg`. IAM decides the same rule on the row (`schema.User.SuperAdmin`),
-so a token reads the way the row it was minted from reads.
+is `AdminOrg` AND whose role there admits write (admin/owner; IAM mints `admin`
+for a row with `IsAdmin`, `member` for any other). IAM decides the same rule on
+the row (`schema.User.SuperAdmin`: owner is `admin` AND `IsAdmin`), so a token
+reads the way the row it was minted from reads, and a demoted SuperAdmin
+(`IsAdmin` false, still a row of the admin org) holds no authority anywhere.
 
 A membership of `admin` held from a brand org confers nothing: not `Sudo`, not
 an `EffectiveOrg` switch into it, not `OrgAdmin`, not a `Grants` path, not
