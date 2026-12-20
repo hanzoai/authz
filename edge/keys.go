@@ -61,6 +61,12 @@ func (k key) public() crypto.PublicKey {
 			return nil
 		}
 		return pk
+	case authz.KtyRetired:
+		pk, err := authz.RetiredPublicKey(k.Alg, k.X)
+		if err != nil {
+			return nil
+		}
+		return pk
 	case "RSA":
 		n, ok := unsigned(k.N)
 		if !ok {

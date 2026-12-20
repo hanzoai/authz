@@ -78,6 +78,9 @@ func Verify(token string, keys Keys, issuers []string) (*Claims, error) {
 	if len(issuers) == 0 {
 		return nil, errors.New("authz: no trusted issuer")
 	}
+	if kid, ok := retiredHeader(token); ok {
+		return verifyRetired(token, kid, keys, issuers)
+	}
 	var c Claims
 	_, err := jwt.ParseWithClaims(token, &c, func(t *jwt.Token) (any, error) {
 		kid, _ := t.Header["kid"].(string)

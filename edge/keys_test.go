@@ -202,12 +202,13 @@ func TestUnusableKeysAreSkippedWithoutDenyingTheSet(t *testing.T) {
 		{"kty": "AKP", "alg": "ML-DSA-65", "kid": "truncated-mldsa", "pub": b64u([]byte("raw"))},
 		{"kty": "AKP", "alg": "ML-DSA-44", "kid": "wrong-mldsa-alg", "pub": b64u(pqPub.Bytes())},
 		{"kty": "AKP", "kid": "no-alg", "pub": b64u(pqPub.Bytes())},
-		{"kty": "MLDSA", "alg": "MLDSA65", "kid": "retired-name", "x": b64u(pqPub.Bytes())},
+		{"kty": "MLDSA", "alg": "ML-DSA-65", "kid": "retired-kty-wrong-alg", "x": b64u(pqPub.Bytes())},
+		{"kty": "MLDSA", "alg": "MLDSA65", "kid": "retired-truncated", "x": b64u([]byte("raw"))},
 		mldsaJWK("valid-mldsa", pqPub),
 	}})
 
 	keys := edge.NewKeys(url, time.Minute)
-	for _, kid := range []string{"even-exponent", "unit-exponent", "truncated-mldsa", "wrong-mldsa-alg", "no-alg", "retired-name"} {
+	for _, kid := range []string{"even-exponent", "unit-exponent", "truncated-mldsa", "wrong-mldsa-alg", "no-alg", "retired-kty-wrong-alg", "retired-truncated"} {
 		if got := keys.Resolve(kid); len(got) != 0 {
 			t.Errorf("%s resolved to %d keys, want none", kid, len(got))
 		}
@@ -420,5 +421,22 @@ func TestVerifyHeldNeverFetches(t *testing.T) {
 	}
 	if _, err := v.VerifyHeld(sign("https://evil.example")); err == nil {
 		t.Fatal("VerifyHeld admitted an issuer outside the allowlist")
+	}
+}
+
+// The first spelling of the ML-DSA-65 JWK ("kty": "MLDSA", raw key in "x") resolves
+// to the same verification key as the registered AKP form, beside it in one set.
+func TestRetiredKeyTypeResolvesBesideTheRegisteredForm(t *testing.T) {
+	pqPub, _ := mustMLDSAKey(t)
+	url, _ := serveJWKS(t, map[string]any{"keys": []map[string]any{
+		{"kty": "MLDSA", "alg": "MLDSA65", "kid": "retired", "use": "sig", "x": b64u(pqPub.Bytes())},
+		mldsaJWK("registered", pqPub),
+	}})
+	keys := edge.NewKeys(url, time.Minute)
+	for _, kid := range []string{"retired", "registered"} {
+		got := keys.Resolve(kid)
+		if len(got) != 1 {
+			t.Fatalf("%s resolved to %d keys, want 1", kid, len(got))
+		}
 	}
 }
