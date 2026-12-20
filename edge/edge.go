@@ -302,7 +302,7 @@ func Cookie(h Headers) string {
 		if v == "" {
 			continue
 		}
-		for i := 1; strings.HasPrefix(want, "__Host-") && i < maxCookieChunks; i++ {
+		for i := 1; strings.HasPrefix(want, hostPrefix) && i < maxCookieChunks; i++ {
 			next := firstCookie(jar, chunkName(want, i))
 			if next == "" {
 				break

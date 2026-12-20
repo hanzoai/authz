@@ -34,7 +34,9 @@ stays down.
 
 A token is about 5.5 KB, over the 4096 bytes a browser keeps per cookie. `edge.Cookies`
 stores it under a `__Host-` name in pieces (`name`, `name.1`, ...) and `edge.Cookie` joins
-them; an unprefixed name is read whole, because a sibling host can set one.
+them; an unprefixed name is read whole, because a sibling host can set one, so `edge.Cookies`
+returns nil for a token that needs two pieces under one and the writer refuses the sign-in.
+Every writer of a session cookie that holds an IAM token uses a `__Host-` name.
 
 ## Runner — a program that holds an org's admin role
 

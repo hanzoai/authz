@@ -3,6 +3,7 @@ package edge
 import (
 	"net/http"
 	"strconv"
+	"strings"
 )
 
 // An ML-DSA-65 access token is about 5 KB: the signature alone is 3309 bytes. A
@@ -19,6 +20,9 @@ const (
 	// maxCookieChunks bounds how many pieces are read or expired, so a request
 	// cannot make the edge walk an unbounded jar.
 	maxCookieChunks = 8
+	// hostPrefix is the cookie-name prefix a browser enforces: Secure, Path=/, no
+	// Domain. Only such a name is written or read in pieces.
+	hostPrefix = "__Host-"
 )
 
 // chunkName is the name of piece i of the cookie base. Piece 0 keeps the name, so a
@@ -36,12 +40,15 @@ func chunkName(base string, i int) string {
 // returned expired, so a shorter token never leaves the tail of the last one behind.
 //
 // A token too long for maxCookieChunks pieces returns nil: it is not stored, and the
-// caller refuses the sign-in rather than keep half a credential.
+// caller refuses the sign-in rather than keep half a credential. So does a token that
+// needs more than one piece under a name that does not begin with __Host-: [Cookie]
+// reads one piece of such a name and no more, so the pieces would be written and
+// never joined.
 func Cookies(c http.Cookie, token string, r *http.Request) []*http.Cookie {
 	var out []*http.Cookie
 	n := 0
 	for rest := token; rest != ""; n++ {
-		if n == maxCookieChunks {
+		if n == maxCookieChunks || (n == 1 && !strings.HasPrefix(c.Name, hostPrefix)) {
 			return nil
 		}
 		piece := rest
