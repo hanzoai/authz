@@ -18,6 +18,24 @@ This file (`LLM.md`) is the canonical agent-facing readme, and the one that is c
 
 See the org-level `LLM.md` at `/Users/a/work/hanzo/hanzoai/LLM.md` for the full inventory of sibling repos and inter-repo dependencies.
 
+## Tokens — ML-DSA-65 as registered JOSE, verified here once
+
+An IAM token is a JWS with header `alg: ML-DSA-65` and a `kid`, signed over the compact
+signing input with the empty context (draft-ietf-cose-dilithium); its key is an AKP JWK
+`{kty, alg: ML-DSA-65, use: sig, kid, pub}`. `authz.Verify` and `edge.Verifier` read it, and
+every service that checks an IAM token goes through them. Stage 1 (tag v1.10.53) also reads
+RS256/ES256 for a caller that names `WithLegacyClassicalCrypto()`, and the retired
+`MLDSA65`/`MLDSA` spelling verify-only; stage 2 (v1.10.54) reads ML-DSA-65 and nothing else.
+
+`edge.Keys` is the JWKS cache: an unknown kid refetches the set at most once per 10 s
+(single flight; a caller already holding a set does not wait), and a held set older than
+max(4 TTLs, 1 h) is not served, so a key IAM removed stops verifying when the publisher
+stays down.
+
+A token is about 5.5 KB, over the 4096 bytes a browser keeps per cookie. `edge.Cookies`
+stores it under a `__Host-` name in pieces (`name`, `name.1`, ...) and `edge.Cookie` joins
+them; an unprefixed name is read whole, because a sibling host can set one.
+
 ## Runner — a program that holds an org's admin role
 
 IAM signs `hanzo_runner` (`Claims.Runner`, `{for, kind, id}`) into the token of an
