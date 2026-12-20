@@ -6,6 +6,7 @@ go 1.27.1
 // signs with, and itself a pure-stdlib module. The serve package, which is the
 // network surface and nothing else, adds the request tier.
 require (
+	github.com/cloudflare/circl v1.6.3
 	github.com/golang-jwt/jwt/v5 v5.3.1
 	lux.network/log v1.6.5
 	zap-proto.io/zip v1.37.51
@@ -15,7 +16,6 @@ require (
 	github.com/andybalholm/brotli v1.2.1 // indirect
 	github.com/cenkalti/backoff v2.2.1+incompatible // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
-	github.com/cloudflare/circl v1.6.3 // indirect
 	github.com/dunglas/httpsfv v1.1.1 // indirect
 	github.com/fasthttp/websocket v1.5.12 // indirect
 	github.com/go-logr/logr v1.4.3 // indirect
