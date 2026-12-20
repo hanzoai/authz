@@ -323,12 +323,17 @@ func (c *Claims) Sudo() bool {
 // plain membership of it. Its plain members
 // are not one tenant: a customer who landed in a brand org shares nothing with its
 // staff, so belonging there opens none of the brand's data.
+//
+// A machine that is no application — a runner, or a token IAM marks as a program —
+// opens its own org and no other: the role in its membership is not a person's.
 func (c *Claims) opens(m Membership) bool {
 	switch {
 	case IsDirectory(m.Org):
 		return false
 	case m.Org == AdminOrg:
 		return c.Sudo()
+	case IsPlatformOrg(m.Org) && c.Machine() && c.App == nil:
+		return m.Org == c.Owner
 	case IsPlatformOrg(m.Org):
 		return c.Sudo() || (c.Machine() && m.Org == c.Owner) || m.Role.Admits(Write)
 	}
