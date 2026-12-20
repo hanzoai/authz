@@ -60,6 +60,7 @@ func TestKeysFailingPublisherIsAskedOncePerFloor(t *testing.T) {
 	defer srv.Close()
 
 	defer edge.SetRefetchFloor(20 * time.Millisecond)()
+	defer edge.SetMinStale(0)()
 	keys := edge.NewKeys(srv.URL, 50*time.Millisecond)
 	if len(keys.Resolve("k")) != 1 {
 		t.Fatal("k not resolved")

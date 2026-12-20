@@ -9,3 +9,11 @@ func SetRefetchFloor(d time.Duration) (restore func()) {
 	refetchFloor = d
 	return func() { refetchFloor = old }
 }
+
+// SetMinStale changes the least age at which a held set stops being served and returns
+// what restores it.
+func SetMinStale(d time.Duration) (restore func()) {
+	old := minStale
+	minStale = d
+	return func() { minStale = old }
+}

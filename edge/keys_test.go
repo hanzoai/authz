@@ -133,14 +133,21 @@ func TestVerifierReadsMLDSA65AndTheClassicalTokensStillLive(t *testing.T) {
 		return s
 	}
 
-	v := edge.NewVerifier(url, []string{"https://hanzo.id"}, nil, time.Minute)
+	// A verifier reads ML-DSA-65 by default and the classical algorithms only when it
+	// names them: the keys are published either way, the algorithm is what is gated.
+	pq := edge.NewVerifier(url, []string{"https://hanzo.id"}, nil, time.Minute)
+	legacy := edge.NewVerifier(url, []string{"https://hanzo.id"}, nil, time.Minute, authz.WithLegacyClassicalCrypto())
 	for name, tok := range map[string]string{
 		"ML-DSA-65": sign(authz.SigningMethodMLDSA65, pqPriv, "cert-hanzo-mldsa65"),
 		"RS256":     sign(jwt.SigningMethodRS256, rsaPriv, "cert-hanzo-rsa"),
 		"ES256":     sign(jwt.SigningMethodES256, ecPriv, "cert-hanzo-ec"),
 	} {
-		if _, err := v.VerifyRaw(tok); err != nil {
-			t.Errorf("%s token refused: %v", name, err)
+		if _, err := legacy.VerifyRaw(tok); err != nil {
+			t.Errorf("%s token refused by a verifier that reads classical: %v", name, err)
+		}
+		_, err := pq.VerifyRaw(tok)
+		if (name == "ML-DSA-65") != (err == nil) {
+			t.Errorf("%s token under the default verifier: err = %v", name, err)
 		}
 	}
 }

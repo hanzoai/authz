@@ -151,9 +151,16 @@ type Keys struct {
 var refetchFloor = 10 * time.Second
 
 // staleFactor bounds how long a set is served after the publisher stops answering:
-// factor times the TTL. Past it the cache holds nothing, so a key the publisher
-// removed does not verify for as long as the publisher stays down.
+// factor times the TTL, and never less than minStale. Past it the cache holds
+// nothing, so a key the publisher removed does not verify for as long as the
+// publisher stays down. A token lives an hour, so a set older than that has outlived
+// everything it could still verify.
 const staleFactor = 8
+
+var minStale = time.Hour
+
+// maxStale is the oldest a held set may be and still be served.
+func (k *Keys) maxStale() time.Duration { return max(staleFactor*k.ttl, minStale) }
 
 // NewKeys returns a cache for a JWKS URL. A non-positive ttl takes the default.
 func NewKeys(url string, ttl time.Duration) *Keys {
@@ -200,7 +207,7 @@ func (k *Keys) Resolve(kid string) []crypto.PublicKey {
 		set, fetched = k.byKid, k.fetched
 		k.mu.RUnlock()
 	}
-	if set == nil || time.Since(fetched) >= staleFactor*k.ttl {
+	if set == nil || time.Since(fetched) >= k.maxStale() {
 		return nil
 	}
 	return set[kid]
@@ -235,6 +242,9 @@ func (k *Keys) Held(kid string) []crypto.PublicKey {
 	}
 	k.mu.RLock()
 	defer k.mu.RUnlock()
+	if time.Since(k.fetched) >= k.maxStale() {
+		return nil
+	}
 	return k.byKid[kid]
 }
 
