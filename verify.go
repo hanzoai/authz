@@ -26,16 +26,32 @@ import (
 // result here. A nil Keys, or one that resolves nothing, verifies nothing.
 type Keys func(kid string) []crypto.PublicKey
 
-// algs are the JOSE `alg` values IAM's signer produces, and the only ones a token
-// may be signed with: RSA and EC from methodForKey, plus ML-DSA-65 for a cert
-// whose crypto algorithm is post-quantum. Anything else — `none`, an HMAC alg
-// where a public key would be accepted as a secret, an alg IAM never emits — is
-// refused before a signature is checked.
+// pqAlgs are the post-quantum JOSE `alg` values accepted by default.
+// Pure-PQ (FIPS 204 ML-DSA-65) is the default trust posture; legacy classical
+// RSA and ECDSA algorithms are refused fail-closed unless explicitly opted in
+// via WithLegacyClassicalCrypto.
+var pqAlgs = []string{AlgMLDSA65}
+
+// legacyClassicalAlgs are the quantum-vulnerable classical JOSE `alg` values
+// admitted ONLY when a caller explicitly passes WithLegacyClassicalCrypto.
+var legacyClassicalAlgs = []string{"RS256", "RS512", "ES256", "ES384", "ES512"}
+
+// VerifyOption configures optional verification behavior on Verify and edge.NewVerifier.
+type VerifyOption func(*verifyConfig)
+
+type verifyConfig struct {
+	allowLegacyClassical bool
+}
+
+// WithLegacyClassicalCrypto explicitly opts into verifying legacy classical
+// JWT algorithms (RS256, RS512, ES256, ES384, ES512) alongside MLDSA65.
 //
-// MLDSA65 verifies only in a process that has registered that signing method; the
-// alg being listed here does not itself supply a verifier, so a process without
-// one fails closed rather than admitting an unverified token.
-var algs = []string{"RS256", "RS512", "ES256", "ES384", "ES512", "MLDSA65"}
+// WARNING: Classical RSA and ECDSA signatures are quantum-vulnerable and
+// disabled by default. Enable this option ONLY for explicit, time-bounded
+// migration windows against legacy issuers; never enable it silently.
+func WithLegacyClassicalCrypto() VerifyOption {
+	return func(c *verifyConfig) { c.allowLegacyClassical = true }
+}
 
 // leeway is the clock skew tolerated on exp and nbf, matching what the edge has
 // been running with. Two spans of it is the widest a token's life can be stretched
@@ -45,15 +61,21 @@ const leeway = 2 * time.Minute
 // Verify parses token, verifies its signature against the keys its `kid` names,
 // and validates issuer and expiry. It returns the claims IAM signed.
 //
+// By default, Verify enforces pure post-quantum signing (`MLDSA65` only) and
+// refuses legacy classical algorithms (`RS256`/`RS512`/`ES256`/`ES384`/`ES512`)
+// fail-closed. Callers that must accept legacy classical tokens during an
+// explicit migration window may opt in with [WithLegacyClassicalCrypto].
+//
 // issuers is an ALLOWLIST, because one deployment fronts several brands and each
 // signs under its own issuer (hanzo.id, lux.id, zoo.id, plus whatever a white-label
 // deployment adds). A single expected issuer cannot express that, and the service
 // that needed it wrote its own reader rather than go without.
 //
-// Verified: the algorithm (against algs, before any signature check), the `kid`
-// (required — a token with no key id is refused rather than tried against every
-// key in the set, which is how a reader ends up accepting a signature from a key
-// the token never named), the signature, the issuer, and expiry with leeway.
+// Verified: the algorithm (against the configured allowlist, before any signature
+// check), the `kid` (required — a token with no key id is refused rather than
+// tried against every key in the set, which is how a reader ends up accepting a
+// signature from a key the token never named), the signature, the issuer, and
+// expiry with leeway.
 //
 // FAIL-SECURE IN BOTH DIRECTIONS on the issuer. An EMPTY allowlist matches nothing
 // and refuses every token — a misconfiguration that empties it must reject rather
@@ -71,7 +93,7 @@ const leeway = 2 * time.Minute
 // RegisteredClaims.Audience, so a service that IS a named audience (a per-org KMS
 // identity checking "<owner>-platform-kms", which Machine already does) checks the
 // one value it owns rather than maintaining a registry of everyone else's.
-func Verify(token string, keys Keys, issuers []string) (*Claims, error) {
+func Verify(token string, keys Keys, issuers []string, opts ...VerifyOption) (*Claims, error) {
 	if token == "" {
 		return nil, errors.New("authz: no token")
 	}
@@ -80,6 +102,18 @@ func Verify(token string, keys Keys, issuers []string) (*Claims, error) {
 	}
 	if len(issuers) == 0 {
 		return nil, errors.New("authz: no trusted issuer")
+	}
+	var cfg verifyConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	validAlgs := pqAlgs
+	if cfg.allowLegacyClassical {
+		validAlgs = make([]string, 0, len(pqAlgs)+len(legacyClassicalAlgs))
+		validAlgs = append(validAlgs, pqAlgs...)
+		validAlgs = append(validAlgs, legacyClassicalAlgs...)
 	}
 	var c Claims
 	_, err := jwt.ParseWithClaims(token, &c, func(t *jwt.Token) (any, error) {
@@ -97,7 +131,7 @@ func Verify(token string, keys Keys, issuers []string) (*Claims, error) {
 		}
 		return set, nil
 	},
-		jwt.WithValidMethods(algs),
+		jwt.WithValidMethods(validAlgs),
 		jwt.WithExpirationRequired(),
 		jwt.WithLeeway(leeway),
 	)

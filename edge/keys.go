@@ -20,6 +20,9 @@ import (
 	"net/http"
 	"sync"
 	"time"
+
+	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
+	"hanzo.ai/authz"
 )
 
 // jwks is the published key set, and key one key in it. Only the fields a
@@ -32,6 +35,7 @@ type jwks struct {
 
 type key struct {
 	Kty string `json:"kty"`
+	Alg string `json:"alg"`
 	Kid string `json:"kid"`
 	Use string `json:"use"`
 	N   string `json:"n"`
@@ -43,14 +47,27 @@ type key struct {
 
 // public materializes a JWK as a verification key.
 //
-// RSA and EC only — the two families IAM's methodForKey signs with. An unknown
-// kty yields no key rather than an error, so one unreadable entry in a published
-// set does not deny every token: the token's own kid either resolves to a usable
-// key or it does not verify. IAM also publishes "MLDSA" for a post-quantum cert,
-// which has no registered JWK representation to parse; it resolves to nothing
-// here, which is the fail-closed answer rather than a silently unverified token.
+// Supports post-quantum ML-DSA-65 ("kty": "MLDSA", "alg": "MLDSA65", raw
+// base64url public key in "x"), plus legacy classical RSA and EC entries for
+// callers that explicitly opt into authz.WithLegacyClassicalCrypto. An unknown
+// kty or malformed entry yields no key rather than an error, so one unreadable
+// entry in a published set does not deny every token: the token's own kid either
+// resolves to a usable key or it does not verify.
 func (k key) public() crypto.PublicKey {
 	switch k.Kty {
+	case "MLDSA":
+		if k.Alg != "" && k.Alg != authz.AlgMLDSA65 {
+			return nil
+		}
+		raw, err := base64.RawURLEncoding.DecodeString(k.X)
+		if err != nil || len(raw) != mldsa65.PublicKeySize {
+			return nil
+		}
+		pk := new(mldsa65.PublicKey)
+		if err := pk.UnmarshalBinary(raw); err != nil {
+			return nil
+		}
+		return pk
 	case "RSA":
 		n, ok := unsigned(k.N)
 		if !ok {
@@ -182,22 +199,10 @@ func (k *Keys) Held(kid string) []crypto.PublicKey {
 	return k.byKid[kid]
 }
 
-// fetch reads the published set and indexes it by kid. A key with no kid is
-// skipped: it can never be named by a token, so keeping it would only widen what
-// an untargeted lookup could reach.
-func (k *Keys) fetch() (map[string][]crypto.PublicKey, error) {
-	resp, err := k.client.Get(k.url)
-	if err != nil {
-		return nil, fmt.Errorf("edge: fetch jwks: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("edge: jwks: status %d", resp.StatusCode)
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return nil, fmt.Errorf("edge: read jwks: %w", err)
-	}
+// ParseJWKS parses a JWKS JSON document and indexes usable signing keys by kid.
+// Keys without a kid or with a non-"sig" use are skipped; malformed or unknown
+// entries are ignored without denying valid sibling keys.
+func ParseJWKS(body []byte) (map[string][]crypto.PublicKey, error) {
 	var set jwks
 	if err := json.Unmarshal(body, &set); err != nil {
 		return nil, fmt.Errorf("edge: parse jwks: %w", err)
@@ -215,4 +220,23 @@ func (k *Keys) fetch() (map[string][]crypto.PublicKey, error) {
 		return nil, fmt.Errorf("edge: jwks published no usable signing key")
 	}
 	return out, nil
+}
+
+// fetch reads the published set and indexes it by kid. A key with no kid is
+// skipped: it can never be named by a token, so keeping it would only widen what
+// an untargeted lookup could reach.
+func (k *Keys) fetch() (map[string][]crypto.PublicKey, error) {
+	resp, err := k.client.Get(k.url)
+	if err != nil {
+		return nil, fmt.Errorf("edge: fetch jwks: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("edge: jwks: status %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, fmt.Errorf("edge: read jwks: %w", err)
+	}
+	return ParseJWKS(body)
 }

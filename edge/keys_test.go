@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 	"github.com/golang-jwt/jwt/v5"
 	"hanzo.ai/authz"
 	"hanzo.ai/authz/edge"
@@ -33,27 +34,41 @@ func serveJWKS(t *testing.T, doc any) (url string, hits *int) {
 
 func b64u(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
 
-// A token verifies against the published key its own kid names, end to end
-// through the decision — the whole point of the split: the edge holds the keys,
-// authz.Verify holds the rule.
-func TestVerifyThroughPublishedRSAKey(t *testing.T) {
-	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+func mustMLDSAKey(t *testing.T) (*mldsa65.PublicKey, *mldsa65.PrivateKey) {
+	t.Helper()
+	pk, sk, err := mldsa65.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	url, hits := serveJWKS(t, map[string]any{"keys": []map[string]any{{
-		"kty": "RSA", "kid": "cert-hanzo", "use": "sig",
-		"n": b64u(priv.N.Bytes()), "e": b64u(big.NewInt(int64(priv.E)).Bytes()),
-	}}})
+	return pk, sk
+}
+
+func mldsaJWK(kid string, pk *mldsa65.PublicKey) map[string]any {
+	return map[string]any{
+		"kty": "MLDSA",
+		"alg": authz.AlgMLDSA65,
+		"kid": kid,
+		"use": "sig",
+		"x":   b64u(pk.Bytes()),
+	}
+}
+
+// A token verifies against the published ML-DSA-65 key its own kid names, end
+// to end through the decision — pure post-quantum is the default path.
+func TestVerifyThroughPublishedMLDSA65Key(t *testing.T) {
+	pk, sk := mustMLDSAKey(t)
+	url, hits := serveJWKS(t, map[string]any{"keys": []map[string]any{
+		mldsaJWK("cert-hanzo-mldsa65", pk),
+	}})
 
 	claims := &authz.Claims{Owner: "acme", PreferredUsername: "alice",
 		Orgs: []authz.Membership{{Org: "acme", Role: authz.Member}}}
 	claims.Issuer = "https://hanzo.id"
 	claims.Subject = "uuid-alice"
 	claims.ExpiresAt = jwt.NewNumericDate(time.Now().Add(time.Hour))
-	tok := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
-	tok.Header["kid"] = "cert-hanzo"
-	signed, err := tok.SignedString(priv)
+	tok := jwt.NewWithClaims(authz.SigningMethodMLDSA65, claims)
+	tok.Header["kid"] = "cert-hanzo-mldsa65"
+	signed, err := tok.SignedString(sk)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,23 +92,105 @@ func TestVerifyThroughPublishedRSAKey(t *testing.T) {
 	}
 }
 
+// Pure-PQ default refuses legacy classical RS256 and ES256 tokens fail-closed;
+// explicit opt-in via authz.WithLegacyClassicalCrypto admits them consciously.
+func TestPurePQDefaultRejectsLegacyClassicalUntilOptedIn(t *testing.T) {
+	pqPub, pqPriv := mustMLDSAKey(t)
+	rsaPriv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ecPriv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	url, _ := serveJWKS(t, map[string]any{"keys": []map[string]any{
+		mldsaJWK("cert-hanzo-mldsa65", pqPub),
+		{
+			"kty": "RSA", "alg": "RS256", "kid": "cert-hanzo-rsa", "use": "sig",
+			"n": b64u(rsaPriv.N.Bytes()), "e": b64u(big.NewInt(int64(rsaPriv.E)).Bytes()),
+		},
+		{
+			"kty": "EC", "alg": "ES256", "kid": "cert-hanzo-ec", "use": "sig", "crv": "P-256",
+			"x": b64u(ecPriv.X.Bytes()), "y": b64u(ecPriv.Y.Bytes()),
+		},
+	}})
+
+	makeClaims := func() *authz.Claims {
+		c := &authz.Claims{Owner: "acme", PreferredUsername: "alice",
+			Orgs: []authz.Membership{{Org: "acme", Role: authz.Member}}}
+		c.Issuer = "https://hanzo.id"
+		c.Subject = "uuid-alice"
+		c.ExpiresAt = jwt.NewNumericDate(time.Now().Add(time.Hour))
+		return c
+	}
+
+	sign := func(method jwt.SigningMethod, key any, kid string) string {
+		t.Helper()
+		tok := jwt.NewWithClaims(method, makeClaims())
+		tok.Header["kid"] = kid
+		s, err := tok.SignedString(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+
+	pqTok := sign(authz.SigningMethodMLDSA65, pqPriv, "cert-hanzo-mldsa65")
+	rsaTok := sign(jwt.SigningMethodRS256, rsaPriv, "cert-hanzo-rsa")
+	ecTok := sign(jwt.SigningMethodES256, ecPriv, "cert-hanzo-ec")
+
+	// Default verifier: Pure-PQ ONLY.
+	pqVerifier := edge.NewVerifier(url, []string{"https://hanzo.id"}, nil, time.Minute)
+	if _, err := pqVerifier.VerifyRaw(pqTok); err != nil {
+		t.Fatalf("default pure-PQ verifier rejected MLDSA65 token: %v", err)
+	}
+	if _, err := pqVerifier.VerifyRaw(rsaTok); err == nil {
+		t.Fatal("default pure-PQ verifier accepted legacy RS256 token")
+	}
+	if _, err := pqVerifier.VerifyRaw(ecTok); err == nil {
+		t.Fatal("default pure-PQ verifier accepted legacy ES256 token")
+	}
+
+	// Direct authz.Verify default also rejects classical algorithms fail-closed.
+	keys := edge.NewKeys(url, time.Minute)
+	if _, err := authz.Verify(rsaTok, keys.Resolve, []string{"https://hanzo.id"}); err == nil {
+		t.Fatal("default authz.Verify accepted legacy RS256 token")
+	}
+	if _, err := authz.Verify(ecTok, keys.Resolve, []string{"https://hanzo.id"}); err == nil {
+		t.Fatal("default authz.Verify accepted legacy ES256 token")
+	}
+
+	// Explicit legacy opt-in: admits MLDSA65 + RS256 + ES256 when consciously enabled.
+	legacyVerifier := edge.NewVerifier(url, []string{"https://hanzo.id"}, nil, time.Minute, authz.WithLegacyClassicalCrypto())
+	if _, err := legacyVerifier.VerifyRaw(pqTok); err != nil {
+		t.Fatalf("legacy opt-in verifier rejected MLDSA65 token: %v", err)
+	}
+	if _, err := legacyVerifier.VerifyRaw(rsaTok); err != nil {
+		t.Fatalf("legacy opt-in verifier rejected RS256 token: %v", err)
+	}
+	if _, err := legacyVerifier.VerifyRaw(ecTok); err != nil {
+		t.Fatalf("legacy opt-in verifier rejected ES256 token: %v", err)
+	}
+}
+
 // A token signed by a key the publisher never published does not verify, however
 // well-formed it is. This is the forged-issuer case.
 func TestForeignKeyDoesNotVerify(t *testing.T) {
-	published, _ := rsa.GenerateKey(rand.Reader, 2048)
-	attacker, _ := rsa.GenerateKey(rand.Reader, 2048)
-	url, _ := serveJWKS(t, map[string]any{"keys": []map[string]any{{
-		"kty": "RSA", "kid": "cert-hanzo", "use": "sig",
-		"n": b64u(published.N.Bytes()), "e": b64u(big.NewInt(int64(published.E)).Bytes()),
-	}}})
+	publishedPub, _ := mustMLDSAKey(t)
+	_, attackerPriv := mustMLDSAKey(t)
+	url, _ := serveJWKS(t, map[string]any{"keys": []map[string]any{
+		mldsaJWK("cert-hanzo-mldsa65", publishedPub),
+	}})
 
 	claims := &authz.Claims{Owner: authz.AdminOrg, PreferredUsername: "root",
 		Orgs: []authz.Membership{{Org: authz.AdminOrg, Role: authz.Admin}}}
 	claims.Issuer = "https://hanzo.id"
 	claims.ExpiresAt = jwt.NewNumericDate(time.Now().Add(time.Hour))
-	tok := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
-	tok.Header["kid"] = "cert-hanzo" // names the real key, signed with another
-	signed, _ := tok.SignedString(attacker)
+	tok := jwt.NewWithClaims(authz.SigningMethodMLDSA65, claims)
+	tok.Header["kid"] = "cert-hanzo-mldsa65" // names the real key, signed with another
+	signed, _ := tok.SignedString(attackerPriv)
 
 	keys := edge.NewKeys(url, time.Minute)
 	if _, err := authz.Verify(signed, keys.Resolve, []string{"https://hanzo.id"}); err == nil {
@@ -124,25 +221,27 @@ func TestPointOffTheCurveIsNotAKey(t *testing.T) {
 	}
 }
 
-// A degenerate RSA exponent is refused rather than handed to crypto/rsa, and an
-// unknown key type resolves to nothing without denying the rest of the set.
+// Degenerate RSA exponents, truncated/unsupported MLDSA entries, and unknown
+// key types resolve to nothing without denying valid sibling keys in the set.
 func TestUnusableKeysAreSkippedWithoutDenyingTheSet(t *testing.T) {
 	priv, _ := rsa.GenerateKey(rand.Reader, 2048)
+	pqPub, _ := mustMLDSAKey(t)
 	url, _ := serveJWKS(t, map[string]any{"keys": []map[string]any{
 		{"kty": "RSA", "kid": "even-exponent", "n": b64u(priv.N.Bytes()), "e": b64u([]byte{4})},
 		{"kty": "RSA", "kid": "unit-exponent", "n": b64u(priv.N.Bytes()), "e": b64u([]byte{1})},
-		{"kty": "MLDSA", "kid": "post-quantum", "x": b64u([]byte("raw"))},
-		{"kty": "RSA", "kid": "no-kid-sibling", "n": b64u(priv.N.Bytes()), "e": b64u(big.NewInt(int64(priv.E)).Bytes())},
+		{"kty": "MLDSA", "alg": "MLDSA65", "kid": "truncated-mldsa", "x": b64u([]byte("raw"))},
+		{"kty": "MLDSA", "alg": "MLDSA44", "kid": "wrong-mldsa-alg", "x": b64u(pqPub.Bytes())},
+		mldsaJWK("valid-mldsa", pqPub),
 	}})
 
 	keys := edge.NewKeys(url, time.Minute)
-	for _, kid := range []string{"even-exponent", "unit-exponent", "post-quantum"} {
+	for _, kid := range []string{"even-exponent", "unit-exponent", "truncated-mldsa", "wrong-mldsa-alg"} {
 		if got := keys.Resolve(kid); len(got) != 0 {
 			t.Errorf("%s resolved to %d keys, want none", kid, len(got))
 		}
 	}
-	if got := keys.Resolve("no-kid-sibling"); len(got) != 1 {
-		t.Errorf("the usable key resolved to %d keys, want 1 — one bad entry denied the set", len(got))
+	if got := keys.Resolve("valid-mldsa"); len(got) != 1 {
+		t.Errorf("the usable MLDSA65 key resolved to %d keys, want 1 — one bad entry denied the set", len(got))
 	}
 	// An unnamed key can never be reached by a token, so it is not indexed at all.
 	if got := keys.Resolve(""); got != nil {
@@ -154,26 +253,25 @@ func TestUnusableKeysAreSkippedWithoutDenyingTheSet(t *testing.T) {
 // what is already held. Failing closed on every token would turn one publisher
 // blip into an outage.
 func TestStaleKeysSurviveAFailedRefresh(t *testing.T) {
-	priv, _ := rsa.GenerateKey(rand.Reader, 2048)
+	pqPub, _ := mustMLDSAKey(t)
 	up := true
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !up {
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"keys": []map[string]any{{
-			"kty": "RSA", "kid": "cert-hanzo", "use": "sig",
-			"n": b64u(priv.N.Bytes()), "e": b64u(big.NewInt(int64(priv.E)).Bytes()),
-		}}})
+		_ = json.NewEncoder(w).Encode(map[string]any{"keys": []map[string]any{
+			mldsaJWK("cert-hanzo-mldsa65", pqPub),
+		}})
 	}))
 	defer srv.Close()
 
 	keys := edge.NewKeys(srv.URL, time.Nanosecond) // every lookup refreshes
-	if len(keys.Resolve("cert-hanzo")) != 1 {
+	if len(keys.Resolve("cert-hanzo-mldsa65")) != 1 {
 		t.Fatal("the first fetch resolved no key")
 	}
 	up = false
-	if len(keys.Resolve("cert-hanzo")) != 1 {
+	if len(keys.Resolve("cert-hanzo-mldsa65")) != 1 {
 		t.Error("a failed refresh dropped keys that were already held")
 	}
 }
@@ -187,7 +285,7 @@ func TestNoKeysMeansNoVerification(t *testing.T) {
 	defer srv.Close()
 
 	keys := edge.NewKeys(srv.URL, time.Minute)
-	if got := keys.Resolve("cert-hanzo"); got != nil {
+	if got := keys.Resolve("cert-hanzo-mldsa65"); got != nil {
 		t.Error("an unreachable publisher resolved a key")
 	}
 	if _, err := authz.Verify("not.a.token", keys.Resolve, []string{"https://hanzo.id"}); err == nil {
@@ -200,16 +298,14 @@ func TestNoKeysMeansNoVerification(t *testing.T) {
 // instead of the one the token named, another skipped the issuer comparison when its
 // configured issuer was empty.
 func TestVerifierRefusesWhatTheCopiesAccepted(t *testing.T) {
-	priv, _ := rsa.GenerateKey(rand.Reader, 2048)
-	other, _ := rsa.GenerateKey(rand.Reader, 2048)
+	pub, priv := mustMLDSAKey(t)
+	otherPub, otherPriv := mustMLDSAKey(t)
 	url, _ := serveJWKS(t, map[string]any{"keys": []map[string]any{
-		{"kty": "RSA", "kid": "cert-hanzo", "use": "sig",
-			"n": b64u(priv.N.Bytes()), "e": b64u(big.NewInt(int64(priv.E)).Bytes())},
-		{"kty": "RSA", "kid": "cert-other", "use": "sig",
-			"n": b64u(other.N.Bytes()), "e": b64u(big.NewInt(int64(other.E)).Bytes())},
+		mldsaJWK("cert-hanzo-mldsa65", pub),
+		mldsaJWK("cert-other-mldsa65", otherPub),
 	}})
 
-	mint := func(key *rsa.PrivateKey, kid, issuer, aud string) string {
+	mint := func(key *mldsa65.PrivateKey, kid, issuer, aud string) string {
 		c := &authz.Claims{Owner: "acme", PreferredUsername: "alice",
 			Orgs: []authz.Membership{{Org: "acme", Role: authz.Member}}}
 		c.Issuer = issuer
@@ -217,7 +313,7 @@ func TestVerifierRefusesWhatTheCopiesAccepted(t *testing.T) {
 		if aud != "" {
 			c.Audience = []string{aud}
 		}
-		tok := jwt.NewWithClaims(jwt.SigningMethodRS256, c)
+		tok := jwt.NewWithClaims(authz.SigningMethodMLDSA65, c)
 		if kid != "" {
 			tok.Header["kid"] = kid
 		}
@@ -230,14 +326,14 @@ func TestVerifierRefusesWhatTheCopiesAccepted(t *testing.T) {
 
 	v := edge.NewVerifier(url, []string{"https://hanzo.id"}, []string{"hanzo-console"}, time.Minute)
 
-	if _, err := v.VerifyRaw(mint(priv, "cert-hanzo", "https://hanzo.id", "hanzo-console")); err != nil {
+	if _, err := v.VerifyRaw(mint(priv, "cert-hanzo-mldsa65", "https://hanzo.id", "hanzo-console")); err != nil {
 		t.Fatalf("a good token was refused: %v", err)
 	}
 
 	// Signed by a key that IS published, but under a kid the token does not name.
 	// A reader that loops over every key in the set accepts this; naming a key is
 	// the whole point of `kid`.
-	if _, err := v.VerifyRaw(mint(other, "cert-hanzo", "https://hanzo.id", "hanzo-console")); err == nil {
+	if _, err := v.VerifyRaw(mint(otherPriv, "cert-hanzo-mldsa65", "https://hanzo.id", "hanzo-console")); err == nil {
 		t.Error("a token verified against a key it did not name")
 	}
 	// No kid at all — refused rather than tried against the set.
@@ -245,11 +341,11 @@ func TestVerifierRefusesWhatTheCopiesAccepted(t *testing.T) {
 		t.Error("a token naming no key verified")
 	}
 	// A foreign issuer.
-	if _, err := v.VerifyRaw(mint(priv, "cert-hanzo", "https://evil.test", "hanzo-console")); err == nil {
+	if _, err := v.VerifyRaw(mint(priv, "cert-hanzo-mldsa65", "https://evil.test", "hanzo-console")); err == nil {
 		t.Error("a foreign issuer verified")
 	}
 	// An audience outside the allowlist.
-	if _, err := v.VerifyRaw(mint(priv, "cert-hanzo", "https://hanzo.id", "someone-elses-app")); err == nil {
+	if _, err := v.VerifyRaw(mint(priv, "cert-hanzo-mldsa65", "https://hanzo.id", "someone-elses-app")); err == nil {
 		t.Error("an unaccepted audience verified")
 	}
 	// Absent is distinct from invalid, so a caller can fall through instead of refusing.
@@ -260,13 +356,13 @@ func TestVerifierRefusesWhatTheCopiesAccepted(t *testing.T) {
 	// An EMPTY issuer allowlist must refuse everything. The copies made this a
 	// skipped comparison, which accepts a token from any issuer.
 	blind := edge.NewVerifier(url, nil, nil, time.Minute)
-	if _, err := blind.VerifyRaw(mint(priv, "cert-hanzo", "https://evil.test", "")); err == nil {
+	if _, err := blind.VerifyRaw(mint(priv, "cert-hanzo-mldsa65", "https://evil.test", "")); err == nil {
 		t.Error("a verifier with no configured issuer accepted a foreign one")
 	}
 
 	// The credential is read off the request too, not only passed in raw.
 	h := http.Header{}
-	h.Set("Authorization", "Bearer "+mint(priv, "cert-hanzo", "https://hanzo.id", "hanzo-console"))
+	h.Set("Authorization", "Bearer "+mint(priv, "cert-hanzo-mldsa65", "https://hanzo.id", "hanzo-console"))
 	if _, err := v.Verify(h); err != nil {
 		t.Errorf("Verify(Headers): %v", err)
 	}
@@ -276,18 +372,17 @@ func TestVerifierRefusesWhatTheCopiesAccepted(t *testing.T) {
 // expected issuer cannot express that, and the service that needed it wrote its own
 // reader rather than go without — so the allowlist is why that reader can now go.
 func TestIssuerAllowlistAdmitsEveryBrandAndNothingElse(t *testing.T) {
-	priv, _ := rsa.GenerateKey(rand.Reader, 2048)
-	url, _ := serveJWKS(t, map[string]any{"keys": []map[string]any{{
-		"kty": "RSA", "kid": "k", "use": "sig",
-		"n": b64u(priv.N.Bytes()), "e": b64u(big.NewInt(int64(priv.E)).Bytes()),
-	}}})
+	pub, priv := mustMLDSAKey(t)
+	url, _ := serveJWKS(t, map[string]any{"keys": []map[string]any{
+		mldsaJWK("k", pub),
+	}})
 
 	mint := func(issuer string) string {
 		c := &authz.Claims{Owner: "acme", PreferredUsername: "a",
 			Orgs: []authz.Membership{{Org: "acme", Role: authz.Member}}}
 		c.Issuer = issuer
 		c.ExpiresAt = jwt.NewNumericDate(time.Now().Add(time.Hour))
-		tok := jwt.NewWithClaims(jwt.SigningMethodRS256, c)
+		tok := jwt.NewWithClaims(authz.SigningMethodMLDSA65, c)
 		tok.Header["kid"] = "k"
 		s, _ := tok.SignedString(priv)
 		return s
@@ -311,22 +406,18 @@ func TestIssuerAllowlistAdmitsEveryBrandAndNothingElse(t *testing.T) {
 // nothing held is no verification, a held key verifies even past its TTL, and the
 // rule is the same one VerifyRaw applies.
 func TestVerifyHeldNeverFetches(t *testing.T) {
-	priv, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	url, hits := serveJWKS(t, map[string]any{"keys": []map[string]any{{
-		"kty": "RSA", "kid": "cert-hanzo", "use": "sig",
-		"n": b64u(priv.N.Bytes()), "e": b64u(big.NewInt(int64(priv.E)).Bytes()),
-	}}})
+	pub, priv := mustMLDSAKey(t)
+	url, hits := serveJWKS(t, map[string]any{"keys": []map[string]any{
+		mldsaJWK("cert-hanzo-mldsa65", pub),
+	}})
 	sign := func(iss string) string {
 		t.Helper()
 		claims := &authz.Claims{Owner: "acme"}
 		claims.Issuer = iss
 		claims.Subject = "uuid-alice"
 		claims.ExpiresAt = jwt.NewNumericDate(time.Now().Add(time.Hour))
-		tok := jwt.NewWithClaims(jwt.SigningMethodRS256, claims)
-		tok.Header["kid"] = "cert-hanzo"
+		tok := jwt.NewWithClaims(authz.SigningMethodMLDSA65, claims)
+		tok.Header["kid"] = "cert-hanzo-mldsa65"
 		s, err := tok.SignedString(priv)
 		if err != nil {
 			t.Fatal(err)
