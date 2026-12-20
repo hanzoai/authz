@@ -203,8 +203,12 @@ func (p *Principal) MemberOf(org string) bool {
 // one, so an admin is an admin wherever their account happens to live. The admin
 // org and a brand's directory are the exceptions [Principal.MemberOf] states: only
 // a SuperAdmin administers them.
+//
+// A machine that is no application administers nothing: a runner's token names its
+// org with the role admin, and that role is what the Factory reads, not a person's
+// authority over the org's rows.
 func (p *Principal) AdminOf(org string) bool {
-	if p == nil || org == "" {
+	if p == nil || org == "" || (p.Machine && p.App == nil) {
 		return false
 	}
 	if org == AdminOrg || IsDirectory(org) {

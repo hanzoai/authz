@@ -18,6 +18,15 @@ This file (`LLM.md`) is the canonical agent-facing readme, and the one that is c
 
 See the org-level `LLM.md` at `/Users/a/work/hanzo/hanzoai/LLM.md` for the full inventory of sibling repos and inter-repo dependencies.
 
+## Runner — a program that holds an org's admin role
+
+IAM signs `hanzo_runner` (`Claims.Runner`, `{for, kind, id}`) into the token of an
+organization's CI runner, whose `orgs` name that org with the role `admin`. Where the marker
+is present `Machine()` is true: `OrgAdmin` and `Sudo` are false and `Principal().Admin` is
+false, in every reader. The org still opens (`Tenancy`, `EffectiveOrg`) for a tenant, so a
+resource server that reads the signed membership set for the runner's own org reads it
+unchanged.
+
 ## SuperAdmin — one rule
 
 `Claims.Sudo` is SuperAdmin: a person (`!Machine()`) whose own org, `Home()` —
