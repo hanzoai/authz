@@ -148,3 +148,32 @@ func TestAShorterTokenExpiresTheTailOfTheLastOne(t *testing.T) {
 		t.Fatalf("expired %d pieces, want the 3 the request carries", n)
 	}
 }
+
+// A browser checks a cookie prefix on the name it is given, so a sibling origin may set
+// "<space>__Host-hanzo_iam_token" and the browser sends it. It is another name.
+func TestAUnicodeSpacedNameIsNotTheName(t *testing.T) {
+	for _, sp := range []string{"\u0085", "\u00a0", "\u2000", "\u2009", "\u205f", "\u3000"} {
+		real := "__Host-hanzo_iam_token=GOOD0; __Host-hanzo_iam_token.1=GOOD1"
+		evil := sp + "__Host-hanzo_iam_token=EVIL0; " + sp + "__Host-hanzo_iam_token.1=EVIL1"
+		for _, jarLine := range []string{evil + "; " + real, real + "; " + evil} {
+			h := http.Header{"Cookie": {jarLine}}
+			if got := edge.Cookie(h); got != "GOOD0GOOD1" {
+				t.Fatalf("%q before or after the real cookie: Cookie = %q", sp, got)
+			}
+			if got := edge.CookieNamed(h, "__Host-hanzo_iam_token"); got != "GOOD0GOOD1" {
+				t.Fatalf("%q: CookieNamed = %q", sp, got)
+			}
+		}
+		if got := edge.Cookie(http.Header{"Cookie": {evil}}); got != "" {
+			t.Fatalf("%q alone is no session, Cookie = %q", sp, got)
+		}
+		splice := sp + "__Host-hanzo_iam_token.1=EVIL1; __Host-hanzo_iam_token=GOOD0"
+		if got := edge.Cookie(http.Header{"Cookie": {splice}}); got != "GOOD0" {
+			t.Fatalf("%q spliced a piece onto the token: Cookie = %q", sp, got)
+		}
+	}
+	// The space and tab a Cookie header puts around a pair are still trimmed.
+	if got := edge.Cookie(http.Header{"Cookie": {"a=b;\t __Host-hanzo_iam_token=GOOD0 ;x=y"}}); got != "GOOD0" {
+		t.Fatalf("ASCII space around a pair: Cookie = %q", got)
+	}
+}

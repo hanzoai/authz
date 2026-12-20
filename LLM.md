@@ -38,7 +38,7 @@ in pieces (`name`, `name.1`, ...) and `edge.Cookie` / `edge.CookieNamed` join th
 session that spans the subdomains of one site). An unprefixed name is read whole, because a sibling
 host can set one, so `edge.Cookies` returns nil for a token that needs two pieces under one, and for a
 cookie whose attributes its prefix forbids (a browser drops those without a word); the writer
-refuses the sign-in. Every writer of a session cookie that holds an IAM token uses a prefixed name.
+refuses the sign-in. Every writer of a session cookie that holds an IAM token uses a prefixed name. A name matches byte for byte: only an ASCII space or tab around a pair is trimmed, so a name with a Unicode space before it, which a sibling origin can set and a browser sends, is another cookie and is never read as the session or as a piece of it. A `__Secure-` cookie with a Domain is one any sibling can also write over; a sibling that plants a piece of its own breaks sign-in until the user clears it, which no reader can prevent.
 
 ## Runner — a program that holds an org's admin role
 

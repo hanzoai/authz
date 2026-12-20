@@ -21,6 +21,7 @@ package edge
 
 import (
 	"encoding/base64"
+	"net/textproto"
 	"strings"
 
 	"hanzo.ai/authz"
@@ -329,14 +330,19 @@ func cookieNamed(jar, name string) string {
 	return v
 }
 
-// firstCookie is the first value the Cookie header carries under name.
+// firstCookie is the first value the Cookie header carries under name. A name matches
+// byte for byte: only the space and tab that surround a pair are trimmed, as
+// net/http does, never the Unicode spaces strings.TrimSpace also strips. A browser
+// checks the __Host- and __Secure- prefix on the name it was given, so
+// "\u2000__Host-hanzo_iam_token" is a cookie any sibling origin may set; it is not
+// the cookie called __Host-hanzo_iam_token, and it must not be read as one.
 func firstCookie(jar, name string) string {
 	for rest := jar; rest != ""; {
 		var pair string
 		pair, rest, _ = strings.Cut(rest, ";")
-		n, value, ok := strings.Cut(strings.TrimSpace(pair), "=")
+		n, value, ok := strings.Cut(textproto.TrimString(pair), "=")
 		if ok && n == name {
-			if v := strings.Trim(strings.TrimSpace(value), `"`); v != "" {
+			if v := strings.Trim(textproto.TrimString(value), `"`); v != "" {
 				return v
 			}
 		}
