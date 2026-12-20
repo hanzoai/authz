@@ -3,6 +3,7 @@ package edge_test
 import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/base64"
@@ -14,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 	"github.com/golang-jwt/jwt/v5"
 	"hanzo.ai/authz"
 	"hanzo.ai/authz/edge"
@@ -34,22 +34,22 @@ func serveJWKS(t *testing.T, doc any) (url string, hits *int) {
 
 func b64u(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
 
-func mustMLDSAKey(t *testing.T) (*mldsa65.PublicKey, *mldsa65.PrivateKey) {
+func mustMLDSAKey(t *testing.T) (*mldsa.PublicKey, *mldsa.PrivateKey) {
 	t.Helper()
-	pk, sk, err := mldsa65.GenerateKey(rand.Reader)
+	sk, err := authz.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
-	return pk, sk
+	return sk.PublicKey(), sk
 }
 
-func mldsaJWK(kid string, pk *mldsa65.PublicKey) map[string]any {
+func mldsaJWK(kid string, pk *mldsa.PublicKey) map[string]any {
 	return map[string]any{
-		"kty": "MLDSA",
+		"kty": authz.KtyAKP,
 		"alg": authz.AlgMLDSA65,
 		"kid": kid,
 		"use": "sig",
-		"x":   b64u(pk.Bytes()),
+		"pub": b64u(pk.Bytes()),
 	}
 }
 
@@ -92,9 +92,9 @@ func TestVerifyThroughPublishedMLDSA65Key(t *testing.T) {
 	}
 }
 
-// Pure-PQ default refuses legacy classical RS256 and ES256 tokens fail-closed;
-// explicit opt-in via authz.WithLegacyClassicalCrypto admits them consciously.
-func TestPurePQDefaultRejectsLegacyClassicalUntilOptedIn(t *testing.T) {
+// While tokens signed before IAM's issuance moved to ML-DSA-65 are still live, the
+// verifier reads both: ML-DSA-65 and the classical RS256 / ES256 they carry.
+func TestVerifierReadsMLDSA65AndTheClassicalTokensStillLive(t *testing.T) {
 	pqPub, pqPriv := mustMLDSAKey(t)
 	rsaPriv, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
@@ -117,18 +117,14 @@ func TestPurePQDefaultRejectsLegacyClassicalUntilOptedIn(t *testing.T) {
 		},
 	}})
 
-	makeClaims := func() *authz.Claims {
+	sign := func(method jwt.SigningMethod, key any, kid string) string {
+		t.Helper()
 		c := &authz.Claims{Owner: "acme", PreferredUsername: "alice",
 			Orgs: []authz.Membership{{Org: "acme", Role: authz.Member}}}
 		c.Issuer = "https://hanzo.id"
 		c.Subject = "uuid-alice"
 		c.ExpiresAt = jwt.NewNumericDate(time.Now().Add(time.Hour))
-		return c
-	}
-
-	sign := func(method jwt.SigningMethod, key any, kid string) string {
-		t.Helper()
-		tok := jwt.NewWithClaims(method, makeClaims())
+		tok := jwt.NewWithClaims(method, c)
 		tok.Header["kid"] = kid
 		s, err := tok.SignedString(key)
 		if err != nil {
@@ -137,41 +133,15 @@ func TestPurePQDefaultRejectsLegacyClassicalUntilOptedIn(t *testing.T) {
 		return s
 	}
 
-	pqTok := sign(authz.SigningMethodMLDSA65, pqPriv, "cert-hanzo-mldsa65")
-	rsaTok := sign(jwt.SigningMethodRS256, rsaPriv, "cert-hanzo-rsa")
-	ecTok := sign(jwt.SigningMethodES256, ecPriv, "cert-hanzo-ec")
-
-	// Default verifier: Pure-PQ ONLY.
-	pqVerifier := edge.NewVerifier(url, []string{"https://hanzo.id"}, nil, time.Minute)
-	if _, err := pqVerifier.VerifyRaw(pqTok); err != nil {
-		t.Fatalf("default pure-PQ verifier rejected MLDSA65 token: %v", err)
-	}
-	if _, err := pqVerifier.VerifyRaw(rsaTok); err == nil {
-		t.Fatal("default pure-PQ verifier accepted legacy RS256 token")
-	}
-	if _, err := pqVerifier.VerifyRaw(ecTok); err == nil {
-		t.Fatal("default pure-PQ verifier accepted legacy ES256 token")
-	}
-
-	// Direct authz.Verify default also rejects classical algorithms fail-closed.
-	keys := edge.NewKeys(url, time.Minute)
-	if _, err := authz.Verify(rsaTok, keys.Resolve, []string{"https://hanzo.id"}); err == nil {
-		t.Fatal("default authz.Verify accepted legacy RS256 token")
-	}
-	if _, err := authz.Verify(ecTok, keys.Resolve, []string{"https://hanzo.id"}); err == nil {
-		t.Fatal("default authz.Verify accepted legacy ES256 token")
-	}
-
-	// Explicit legacy opt-in: admits MLDSA65 + RS256 + ES256 when consciously enabled.
-	legacyVerifier := edge.NewVerifier(url, []string{"https://hanzo.id"}, nil, time.Minute, authz.WithLegacyClassicalCrypto())
-	if _, err := legacyVerifier.VerifyRaw(pqTok); err != nil {
-		t.Fatalf("legacy opt-in verifier rejected MLDSA65 token: %v", err)
-	}
-	if _, err := legacyVerifier.VerifyRaw(rsaTok); err != nil {
-		t.Fatalf("legacy opt-in verifier rejected RS256 token: %v", err)
-	}
-	if _, err := legacyVerifier.VerifyRaw(ecTok); err != nil {
-		t.Fatalf("legacy opt-in verifier rejected ES256 token: %v", err)
+	v := edge.NewVerifier(url, []string{"https://hanzo.id"}, nil, time.Minute)
+	for name, tok := range map[string]string{
+		"ML-DSA-65": sign(authz.SigningMethodMLDSA65, pqPriv, "cert-hanzo-mldsa65"),
+		"RS256":     sign(jwt.SigningMethodRS256, rsaPriv, "cert-hanzo-rsa"),
+		"ES256":     sign(jwt.SigningMethodES256, ecPriv, "cert-hanzo-ec"),
+	} {
+		if _, err := v.VerifyRaw(tok); err != nil {
+			t.Errorf("%s token refused: %v", name, err)
+		}
 	}
 }
 
@@ -229,13 +199,15 @@ func TestUnusableKeysAreSkippedWithoutDenyingTheSet(t *testing.T) {
 	url, _ := serveJWKS(t, map[string]any{"keys": []map[string]any{
 		{"kty": "RSA", "kid": "even-exponent", "n": b64u(priv.N.Bytes()), "e": b64u([]byte{4})},
 		{"kty": "RSA", "kid": "unit-exponent", "n": b64u(priv.N.Bytes()), "e": b64u([]byte{1})},
-		{"kty": "MLDSA", "alg": "MLDSA65", "kid": "truncated-mldsa", "x": b64u([]byte("raw"))},
-		{"kty": "MLDSA", "alg": "MLDSA44", "kid": "wrong-mldsa-alg", "x": b64u(pqPub.Bytes())},
+		{"kty": "AKP", "alg": "ML-DSA-65", "kid": "truncated-mldsa", "pub": b64u([]byte("raw"))},
+		{"kty": "AKP", "alg": "ML-DSA-44", "kid": "wrong-mldsa-alg", "pub": b64u(pqPub.Bytes())},
+		{"kty": "AKP", "kid": "no-alg", "pub": b64u(pqPub.Bytes())},
+		{"kty": "MLDSA", "alg": "MLDSA65", "kid": "retired-name", "x": b64u(pqPub.Bytes())},
 		mldsaJWK("valid-mldsa", pqPub),
 	}})
 
 	keys := edge.NewKeys(url, time.Minute)
-	for _, kid := range []string{"even-exponent", "unit-exponent", "truncated-mldsa", "wrong-mldsa-alg"} {
+	for _, kid := range []string{"even-exponent", "unit-exponent", "truncated-mldsa", "wrong-mldsa-alg", "no-alg", "retired-name"} {
 		if got := keys.Resolve(kid); len(got) != 0 {
 			t.Errorf("%s resolved to %d keys, want none", kid, len(got))
 		}
@@ -305,7 +277,7 @@ func TestVerifierRefusesWhatTheCopiesAccepted(t *testing.T) {
 		mldsaJWK("cert-other-mldsa65", otherPub),
 	}})
 
-	mint := func(key *mldsa65.PrivateKey, kid, issuer, aud string) string {
+	mint := func(key *mldsa.PrivateKey, kid, issuer, aud string) string {
 		c := &authz.Claims{Owner: "acme", PreferredUsername: "alice",
 			Orgs: []authz.Membership{{Org: "acme", Role: authz.Member}}}
 		c.Issuer = issuer

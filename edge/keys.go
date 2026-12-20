@@ -21,7 +21,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 	"hanzo.ai/authz"
 )
 
@@ -36,6 +35,7 @@ type jwks struct {
 type key struct {
 	Kty string `json:"kty"`
 	Alg string `json:"alg"`
+	Pub string `json:"pub"`
 	Kid string `json:"kid"`
 	Use string `json:"use"`
 	N   string `json:"n"`
@@ -47,24 +47,17 @@ type key struct {
 
 // public materializes a JWK as a verification key.
 //
-// Supports post-quantum ML-DSA-65 ("kty": "MLDSA", "alg": "MLDSA65", raw
-// base64url public key in "x"), plus legacy classical RSA and EC entries for
-// callers that explicitly opt into authz.WithLegacyClassicalCrypto. An unknown
-// kty or malformed entry yields no key rather than an error, so one unreadable
-// entry in a published set does not deny every token: the token's own kid either
-// resolves to a usable key or it does not verify.
+// ML-DSA-65 ("kty": "AKP", "alg": "ML-DSA-65", base64url "pub") is the key IAM
+// signs with; RSA and EC entries are read only while tokens signed before the
+// move to ML-DSA-65 are still live. An unknown kty or a malformed entry yields no
+// key rather than an error, so one unreadable entry in a published set does not
+// deny every token: the token's own kid either resolves to a usable key or it
+// does not verify.
 func (k key) public() crypto.PublicKey {
 	switch k.Kty {
-	case "MLDSA":
-		if k.Alg != "" && k.Alg != authz.AlgMLDSA65 {
-			return nil
-		}
-		raw, err := base64.RawURLEncoding.DecodeString(k.X)
-		if err != nil || len(raw) != mldsa65.PublicKeySize {
-			return nil
-		}
-		pk := new(mldsa65.PublicKey)
-		if err := pk.UnmarshalBinary(raw); err != nil {
+	case authz.KtyAKP:
+		pk, err := authz.JWK{Kty: k.Kty, Alg: k.Alg, Use: k.Use, Kid: k.Kid, Pub: k.Pub}.PublicKey()
+		if err != nil {
 			return nil
 		}
 		return pk

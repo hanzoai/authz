@@ -26,32 +26,12 @@ import (
 // result here. A nil Keys, or one that resolves nothing, verifies nothing.
 type Keys func(kid string) []crypto.PublicKey
 
-// pqAlgs are the post-quantum JOSE `alg` values accepted by default.
-// Pure-PQ (FIPS 204 ML-DSA-65) is the default trust posture; legacy classical
-// RSA and ECDSA algorithms are refused fail-closed unless explicitly opted in
-// via WithLegacyClassicalCrypto.
-var pqAlgs = []string{AlgMLDSA65}
-
-// legacyClassicalAlgs are the quantum-vulnerable classical JOSE `alg` values
-// admitted ONLY when a caller explicitly passes WithLegacyClassicalCrypto.
-var legacyClassicalAlgs = []string{"RS256", "RS512", "ES256", "ES384", "ES512"}
-
-// VerifyOption configures optional verification behavior on Verify and edge.NewVerifier.
-type VerifyOption func(*verifyConfig)
-
-type verifyConfig struct {
-	allowLegacyClassical bool
-}
-
-// WithLegacyClassicalCrypto explicitly opts into verifying legacy classical
-// JWT algorithms (RS256, RS512, ES256, ES384, ES512) alongside MLDSA65.
-//
-// WARNING: Classical RSA and ECDSA signatures are quantum-vulnerable and
-// disabled by default. Enable this option ONLY for explicit, time-bounded
-// migration windows against legacy issuers; never enable it silently.
-func WithLegacyClassicalCrypto() VerifyOption {
-	return func(c *verifyConfig) { c.allowLegacyClassical = true }
-}
+// algs are the JOSE `alg` values a token may be signed with. ML-DSA-65 is the
+// signature IAM issues; the classical RS/ES algorithms remain only so tokens
+// signed before IAM's issuance moved to ML-DSA-65 stay verifiable until they
+// expire. Anything else — `none`, an HMAC alg where a public key would be
+// accepted as a secret — is refused before a signature is checked.
+var algs = []string{AlgMLDSA65, "RS256", "RS512", "ES256", "ES384", "ES512"}
 
 // leeway is the clock skew tolerated on exp and nbf, matching what the edge has
 // been running with. Two spans of it is the widest a token's life can be stretched
@@ -60,11 +40,6 @@ const leeway = 2 * time.Minute
 
 // Verify parses token, verifies its signature against the keys its `kid` names,
 // and validates issuer and expiry. It returns the claims IAM signed.
-//
-// By default, Verify enforces pure post-quantum signing (`MLDSA65` only) and
-// refuses legacy classical algorithms (`RS256`/`RS512`/`ES256`/`ES384`/`ES512`)
-// fail-closed. Callers that must accept legacy classical tokens during an
-// explicit migration window may opt in with [WithLegacyClassicalCrypto].
 //
 // issuers is an ALLOWLIST, because one deployment fronts several brands and each
 // signs under its own issuer (hanzo.id, lux.id, zoo.id, plus whatever a white-label
@@ -93,7 +68,7 @@ const leeway = 2 * time.Minute
 // RegisteredClaims.Audience, so a service that IS a named audience (a per-org KMS
 // identity checking "<owner>-platform-kms", which Machine already does) checks the
 // one value it owns rather than maintaining a registry of everyone else's.
-func Verify(token string, keys Keys, issuers []string, opts ...VerifyOption) (*Claims, error) {
+func Verify(token string, keys Keys, issuers []string) (*Claims, error) {
 	if token == "" {
 		return nil, errors.New("authz: no token")
 	}
@@ -102,18 +77,6 @@ func Verify(token string, keys Keys, issuers []string, opts ...VerifyOption) (*C
 	}
 	if len(issuers) == 0 {
 		return nil, errors.New("authz: no trusted issuer")
-	}
-	var cfg verifyConfig
-	for _, opt := range opts {
-		if opt != nil {
-			opt(&cfg)
-		}
-	}
-	validAlgs := pqAlgs
-	if cfg.allowLegacyClassical {
-		validAlgs = make([]string, 0, len(pqAlgs)+len(legacyClassicalAlgs))
-		validAlgs = append(validAlgs, pqAlgs...)
-		validAlgs = append(validAlgs, legacyClassicalAlgs...)
 	}
 	var c Claims
 	_, err := jwt.ParseWithClaims(token, &c, func(t *jwt.Token) (any, error) {
@@ -131,7 +94,7 @@ func Verify(token string, keys Keys, issuers []string, opts ...VerifyOption) (*C
 		}
 		return set, nil
 	},
-		jwt.WithValidMethods(validAlgs),
+		jwt.WithValidMethods(algs),
 		jwt.WithExpirationRequired(),
 		jwt.WithLeeway(leeway),
 	)
