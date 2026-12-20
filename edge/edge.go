@@ -285,8 +285,10 @@ var cookieNames = []string{
 // sibling host appends, and last-wins would let it overwrite the real session.
 //
 // A token longer than one cookie holds is split (see [Cookies]); the pieces are
-// read back in order and joined. A missing piece or a piece from another token
-// makes the signature fail, which refuses the request like any other bad token.
+// read back in order and joined, and only under the __Host- name: a browser refuses
+// a Domain-scoped cookie of that prefix, so a sibling host cannot append a piece of
+// its own. A missing piece or a piece from another token makes the signature fail,
+// which refuses the request like any other bad token.
 func Cookie(h Headers) string {
 	if h == nil {
 		return ""
@@ -300,7 +302,7 @@ func Cookie(h Headers) string {
 		if v == "" {
 			continue
 		}
-		for i := 1; i < maxCookieChunks; i++ {
+		for i := 1; strings.HasPrefix(want, "__Host-") && i < maxCookieChunks; i++ {
 			next := firstCookie(jar, chunkName(want, i))
 			if next == "" {
 				break

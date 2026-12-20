@@ -77,11 +77,11 @@ func TestKeysFailingPublisherIsAskedOncePerFloor(t *testing.T) {
 	if len(keys.Resolve("k")) != 1 {
 		t.Fatal("the held set was not served while the publisher is down")
 	}
-	// A set the publisher has not renewed for eight TTLs is not served: a key it
+	// A set the publisher has not renewed for four TTLs is not served: a key it
 	// removed does not verify for as long as the publisher stays down.
-	time.Sleep(450 * time.Millisecond)
+	time.Sleep(250 * time.Millisecond)
 	if len(keys.Resolve("k")) != 0 {
-		t.Fatal("a set older than eight TTLs was served")
+		t.Fatal("a set older than four TTLs was served")
 	}
 }
 

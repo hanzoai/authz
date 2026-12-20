@@ -9,7 +9,9 @@ import (
 // browser drops a cookie whose name and value together pass 4096 bytes, silently,
 // so a session that stored the token in one cookie signs in and is signed out again
 // on the next request. A token that does not fit is split across cookies named
-// name, name.1, name.2 ... and [Cookie] joins them.
+// name, name.1, name.2 ... and [Cookie] joins them. Only a __Host- name is split: the
+// browser refuses a Domain-scoped cookie of that prefix, so a sibling host cannot add
+// a piece to a session it does not own.
 const (
 	// maxCookieValue is the most one cookie carries: under the 4096-byte limit with
 	// room for the name and a long one at that.

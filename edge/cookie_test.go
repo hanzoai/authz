@@ -54,9 +54,19 @@ func TestPiecesJoinInOrderAndOnlyUnderTheMintedName(t *testing.T) {
 
 func TestADuplicatePieceTakesTheFirst(t *testing.T) {
 	h := http.Header{}
-	h.Set("Cookie", "hanzo_iam_token=AAA; hanzo_iam_token.1=BBB; hanzo_iam_token.1=ZZZ")
+	h.Set("Cookie", "__Host-hanzo_iam_token=AAA; __Host-hanzo_iam_token.1=BBB; __Host-hanzo_iam_token.1=ZZZ")
 	if got := edge.Cookie(h); got != "AAABBB" {
 		t.Fatalf("got %q, want the first piece to win", got)
+	}
+}
+
+// A sibling host can set a Domain-scoped cookie of an unprefixed name, so a piece it adds
+// must never join a session it does not own.
+func TestOnlyTheHostPrefixedNameIsJoined(t *testing.T) {
+	h := http.Header{}
+	h.Set("Cookie", "hanzo_iam_token=AAA; hanzo_iam_token.1=BBB")
+	if got := edge.Cookie(h); got != "AAA" {
+		t.Fatalf("got %q: an unprefixed name must not take a second piece", got)
 	}
 }
 

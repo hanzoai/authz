@@ -155,7 +155,7 @@ var refetchFloor = 10 * time.Second
 // nothing, so a key the publisher removed does not verify for as long as the
 // publisher stays down. A token lives an hour, so a set older than that has outlived
 // everything it could still verify.
-const staleFactor = 8
+const staleFactor = 4
 
 var minStale = time.Hour
 
