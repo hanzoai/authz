@@ -154,10 +154,31 @@ type Claims struct {
 	// whole security property apart in effect.
 	Type string `json:"type,omitempty"`
 
+	// Runner is IAM's marker on the token it signs for an organization's CI runner:
+	// the credential that organization's administrator mints for `<org>-runner`
+	// (iam internal/oidc runner.go), which the Factory reads and no other resource
+	// server is meant to.
+	//
+	// Such a token names its org with the role admin, because that is how the Factory
+	// reads what a runner may do FOR the org, and that is also the shape of a person who
+	// administers it. The marker is what tells them apart: it is signed, only the
+	// runner mint writes it, and where it is present the subject is a program
+	// ([Claims.Machine]) whatever its `orgs` say — so no reader that asks OrgAdmin or
+	// Sudo takes a runner for an org's administrator.
+	Runner *RunnerMark `json:"hanzo_runner,omitempty"`
+
 	// App is the confidential client the request authenticated as, or nil for a
 	// human. IAM resolves it from its own application row and sets it after
 	// verification; it is never decoded from the token, so `json:"-"`.
 	App *App `json:"-"`
+}
+
+// RunnerMark is the claim IAM signs into a runner's token: the org the runner acts
+// for, what kind of owner that is, and the credential's own id.
+type RunnerMark struct {
+	For  string `json:"for"`
+	Kind string `json:"kind"`
+	ID   string `json:"id"`
 }
 
 // AdminOrg is the reserved org slug IAM seeds PLATFORM (sudo) admins into.
@@ -210,6 +231,10 @@ func (c *Claims) Home() string {
 // its own application row after verification, so it is a statement rather than a
 // claim, and it stands on its own.
 //
+// So is a runner: IAM signs [Claims.Runner] into the token of an organization's CI
+// runner, whose `orgs` name its org with the role admin. That is a program holding a
+// role, not a person holding an org, and it reads as one here.
+//
 // WHAT THIS REPLACES: `tokenType == "application"` and an owner-bound
 // "<owner>-platform-kms" audience. IAM assigns `tokenType` exactly two values,
 // "access-token" and "id-token" (internal/oidc/jwt.go), and never "application" —
@@ -222,7 +247,7 @@ func (c *Claims) Machine() bool {
 	if c == nil {
 		return false
 	}
-	return c.App != nil || c.Program() || len(c.Orgs) == 0
+	return c.App != nil || c.Program() || c.Runner != nil || len(c.Orgs) == 0
 }
 
 // Program is the value IAM signs into [Claims.Type] for a client_credentials
