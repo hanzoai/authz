@@ -44,6 +44,10 @@ type Verifier struct {
 	// consoles" — and a service that is itself a named audience checks the one value
 	// it owns instead, which is what Claims.Machine does for the per-org KMS identity.
 	audiences []string
+
+	// verifyOpts are forwarded verbatim to authz.Verify. Empty admits ML-DSA-65 only;
+	// a caller that must read classical tokens passes authz.WithLegacyClassicalCrypto.
+	verifyOpts []authz.VerifyOption
 }
 
 // NewVerifier builds a Verifier. A non-positive ttl takes the key cache's default.
@@ -53,8 +57,8 @@ type Verifier struct {
 // accepting server, so having no opinion about it is a coherent position. An empty
 // ISSUER list refuses everything, because the issuer is who SIGNED the token and
 // having no opinion about that is not a position, it is an open door.
-func NewVerifier(jwksURL string, issuers, audiences []string, ttl time.Duration) *Verifier {
-	return &Verifier{keys: NewKeys(jwksURL, ttl), issuers: issuers, audiences: audiences}
+func NewVerifier(jwksURL string, issuers, audiences []string, ttl time.Duration, opts ...authz.VerifyOption) *Verifier {
+	return &Verifier{keys: NewKeys(jwksURL, ttl), issuers: issuers, audiences: audiences, verifyOpts: slices.Clone(opts)}
 }
 
 // Verify extracts the credential a request carries — Bearer, then HTTP Basic, then
@@ -92,7 +96,7 @@ func (v *Verifier) verify(raw string, keys authz.Keys) (*authz.Claims, error) {
 	if raw == "" {
 		return nil, ErrNoToken
 	}
-	claims, err := authz.Verify(raw, keys, v.issuers)
+	claims, err := authz.Verify(raw, keys, v.issuers, v.verifyOpts...)
 	if err != nil {
 		return nil, err
 	}

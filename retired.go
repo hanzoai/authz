@@ -43,14 +43,18 @@ func retiredHeader(token string) (kid string, ok bool) {
 	if err != nil {
 		return "", false
 	}
-	var h struct {
-		Alg string `json:"alg"`
-		Kid string `json:"kid"`
-	}
-	if json.Unmarshal(raw, &h) != nil || h.Alg != algRetired {
+	// A map, not a struct: encoding/json matches struct fields to keys without regard
+	// to case, so a header {"alg":"none","ALG":"MLDSA65"} would read as this alg here
+	// while golang-jwt, which decodes to a map, reads "none".
+	var h map[string]any
+	if json.Unmarshal(raw, &h) != nil {
 		return "", false
 	}
-	return h.Kid, true
+	if alg, _ := h["alg"].(string); alg != algRetired {
+		return "", false
+	}
+	kid, _ = h["kid"].(string)
+	return kid, true
 }
 
 // verifyRetired is Verify for a token whose header names the retired alg. The order

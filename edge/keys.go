@@ -139,8 +139,21 @@ type Keys struct {
 
 	mu      sync.RWMutex
 	byKid   map[string][]crypto.PublicKey
-	fetched time.Time
+	fetched time.Time // the last fetch that succeeded
+	tried   time.Time // the last fetch attempted, whether or not it succeeded
+
+	fetching sync.Mutex // one fetch at a time; held for the length of the request
 }
+
+// refetchFloor is the least time between two fetches of one JWKS, success or failure.
+// A failing publisher is asked once per floor rather than once per request, and a
+// token naming a key the set does not hold can make the cache ask at most that often.
+var refetchFloor = 10 * time.Second
+
+// staleFactor bounds how long a set is served after the publisher stops answering:
+// factor times the TTL. Past it the cache holds nothing, so a key the publisher
+// removed does not verify for as long as the publisher stays down.
+const staleFactor = 8
 
 // NewKeys returns a cache for a JWKS URL. A non-positive ttl takes the default.
 func NewKeys(url string, ttl time.Duration) *Keys {
@@ -150,10 +163,16 @@ func NewKeys(url string, ttl time.Duration) *Keys {
 	return &Keys{url: url, ttl: ttl, client: &http.Client{Timeout: 10 * time.Second}}
 }
 
-// Resolve returns the keys published under kid, refreshing past the TTL. It is
-// the authz.Keys the decision consumes:
+// Resolve returns the keys published under kid. It is the authz.Keys the decision
+// consumes:
 //
 //	authz.Verify(token, keys.Resolve, issuer)
+//
+// The set is refreshed past the TTL, and also when it does not hold kid (a key IAM
+// published after the last fetch), each at most once per refetchFloor. Only one fetch
+// runs at a time: a caller that finds one running and holds a set serves that set
+// rather than waiting on the network, and a caller with no set waits for the fetch. A
+// set older than staleFactor times the TTL is not served.
 //
 // An empty kid resolves nothing. Verify already refuses a token that names no key
 // — trying every key in a set is how a reader ends up accepting a signature from a
@@ -164,24 +183,45 @@ func (k *Keys) Resolve(kid string) []crypto.PublicKey {
 		return nil
 	}
 	k.mu.RLock()
-	fresh := k.byKid != nil && time.Since(k.fetched) < k.ttl
-	found := k.byKid[kid]
+	set, fetched, tried := k.byKid, k.fetched, k.tried
 	k.mu.RUnlock()
-	if fresh {
-		return found
-	}
 
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	if k.byKid != nil && time.Since(k.fetched) < k.ttl {
-		return k.byKid[kid] // another caller refreshed while this one waited
+	now := time.Now()
+	due := set == nil || now.Sub(fetched) >= k.ttl || set[kid] == nil
+	if due && now.Sub(tried) >= refetchFloor {
+		if k.fetching.TryLock() {
+			k.refresh()
+			k.fetching.Unlock()
+		} else if set == nil {
+			k.fetching.Lock() // nothing to serve: wait for the fetch in flight
+			k.fetching.Unlock()
+		}
+		k.mu.RLock()
+		set, fetched = k.byKid, k.fetched
+		k.mu.RUnlock()
 	}
-	if set, err := k.fetch(); err == nil {
-		k.byKid, k.fetched = set, time.Now()
-	} else if k.byKid == nil {
+	if set == nil || time.Since(fetched) >= staleFactor*k.ttl {
 		return nil
 	}
-	return k.byKid[kid]
+	return set[kid]
+}
+
+// refresh fetches the set unless another caller did within the floor. A failure
+// keeps the set already held and still starts the floor.
+func (k *Keys) refresh() {
+	k.mu.RLock()
+	tried := k.tried
+	k.mu.RUnlock()
+	if time.Since(tried) < refetchFloor {
+		return
+	}
+	set, err := k.fetch()
+	k.mu.Lock()
+	k.tried = time.Now()
+	if err == nil {
+		k.byKid, k.fetched = set, k.tried
+	}
+	k.mu.Unlock()
 }
 
 // Held returns the keys published under kid from the set already fetched, stale
