@@ -283,6 +283,10 @@ var cookieNames = []string{
 // accessor, so both edges read the same names in the same order. A duplicate name
 // takes the FIRST value: a later one is what an attacker who can set a cookie on a
 // sibling host appends, and last-wins would let it overwrite the real session.
+//
+// A token longer than one cookie holds is split (see [Cookies]); the pieces are
+// read back in order and joined. A missing piece or a piece from another token
+// makes the signature fail, which refuses the request like any other bad token.
 func Cookie(h Headers) string {
 	if h == nil {
 		return ""
@@ -292,15 +296,31 @@ func Cookie(h Headers) string {
 		return ""
 	}
 	for _, want := range cookieNames {
-		rest := jar
-		for rest != "" {
-			var pair string
-			pair, rest, _ = strings.Cut(rest, ";")
-			name, value, ok := strings.Cut(strings.TrimSpace(pair), "=")
-			if ok && name == want {
-				if v := strings.Trim(strings.TrimSpace(value), `"`); v != "" {
-					return v
-				}
+		v := firstCookie(jar, want)
+		if v == "" {
+			continue
+		}
+		for i := 1; i < maxCookieChunks; i++ {
+			next := firstCookie(jar, chunkName(want, i))
+			if next == "" {
+				break
+			}
+			v += next
+		}
+		return v
+	}
+	return ""
+}
+
+// firstCookie is the first value the Cookie header carries under name.
+func firstCookie(jar, name string) string {
+	for rest := jar; rest != ""; {
+		var pair string
+		pair, rest, _ = strings.Cut(rest, ";")
+		n, value, ok := strings.Cut(strings.TrimSpace(pair), "=")
+		if ok && n == name {
+			if v := strings.Trim(strings.TrimSpace(value), `"`); v != "" {
+				return v
 			}
 		}
 	}
