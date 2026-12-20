@@ -83,8 +83,54 @@ func TestAnUnprefixedNameTakesOnePieceOrNone(t *testing.T) {
 	}
 }
 
+// A session that spans the subdomains of a site is a __Secure- cookie with a Domain.
+func TestASecurePrefixedNameWithADomainTakesPieces(t *testing.T) {
+	base := http.Cookie{Name: "__Secure-hanzo_iam_token", Path: "/", Domain: ".hanzo.ai", Secure: true, HttpOnly: true, MaxAge: 3600}
+	tok := token(5300)
+	got := edge.Cookies(base, tok, nil)
+	if len(got) != 2 {
+		t.Fatalf("a 5300-byte token needs two pieces: %d", len(got))
+	}
+	for _, c := range got {
+		if len(c.Name)+len(c.Value) > 4096 || c.Domain != ".hanzo.ai" {
+			t.Fatalf("piece %s: %d bytes, domain %q", c.Name, len(c.Name)+len(c.Value), c.Domain)
+		}
+	}
+	if edge.Cookie(jar(got...)) != tok {
+		t.Fatal("the token did not survive the jar")
+	}
+}
+
+// A cookie its prefix forbids is dropped by the browser without a word, so the writer
+// is told here.
+func TestACookieItsPrefixForbidsIsNotWritten(t *testing.T) {
+	for name, c := range map[string]http.Cookie{
+		"__Host- with a Domain":     {Name: "__Host-hanzo_iam_token", Path: "/", Domain: ".hanzo.ai", Secure: true},
+		"__Host- not Secure":        {Name: "__Host-hanzo_iam_token", Path: "/"},
+		"__Host- with another Path": {Name: "__Host-hanzo_iam_token", Path: "/app", Secure: true},
+		"__Secure- not Secure":      {Name: "__Secure-hanzo_iam_token", Path: "/", Domain: ".hanzo.ai"},
+	} {
+		if got := edge.Cookies(c, token(10), nil); got != nil {
+			t.Errorf("%s: written: %+v", name, got)
+		}
+	}
+}
+
+// A service that keeps the token under a name of its own reads it the same way.
+func TestCookieNamedJoinsThePiecesOfItsName(t *testing.T) {
+	base := http.Cookie{Name: "__Host-cd.token", Path: "/", Secure: true}
+	tok := token(7000)
+	h := jar(edge.Cookies(base, tok, nil)...)
+	if got := edge.CookieNamed(h, "__Host-cd.token"); got != tok {
+		t.Fatalf("read %d bytes, want %d", len(got), len(tok))
+	}
+	if got := edge.CookieNamed(h, "cd.token"); got != "" {
+		t.Fatalf("another name read %d bytes", len(got))
+	}
+}
+
 func TestAShorterTokenExpiresTheTailOfTheLastOne(t *testing.T) {
-	base := http.Cookie{Name: "__Host-hanzo_iam_token", Path: "/", MaxAge: 3600}
+	base := http.Cookie{Name: "__Host-hanzo_iam_token", Path: "/", Secure: true, MaxAge: 3600}
 	r := httptest.NewRequest("GET", "/", nil)
 	for _, c := range edge.Cookies(base, token(8000), nil) {
 		r.AddCookie(c)

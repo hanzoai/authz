@@ -272,7 +272,7 @@ func Basic(h Headers) string {
 // name to shadow it. The unprefixed names stay for clients that already mint them,
 // and are read only when no un-shadowable cookie is present.
 var cookieNames = []string{
-	"__Host-hanzo_iam_token", "hanzo_iam_token",
+	"__Host-hanzo_iam_token", "__Secure-hanzo_iam_token", "hanzo_iam_token",
 	"iam_access_token", "access_token", "hanzo_token",
 }
 
@@ -285,10 +285,9 @@ var cookieNames = []string{
 // sibling host appends, and last-wins would let it overwrite the real session.
 //
 // A token longer than one cookie holds is split (see [Cookies]); the pieces are
-// read back in order and joined, and only under the __Host- name: a browser refuses
-// a Domain-scoped cookie of that prefix, so a sibling host cannot append a piece of
-// its own. A missing piece or a piece from another token makes the signature fail,
-// which refuses the request like any other bad token.
+// read back in order and joined under a __Host- or __Secure- name only. A missing
+// piece or a piece from another token makes the signature fail, which refuses the
+// request like any other bad token.
 func Cookie(h Headers) string {
 	if h == nil {
 		return ""
@@ -298,20 +297,36 @@ func Cookie(h Headers) string {
 		return ""
 	}
 	for _, want := range cookieNames {
-		v := firstCookie(jar, want)
-		if v == "" {
-			continue
+		if v := cookieNamed(jar, want); v != "" {
+			return v
 		}
-		for i := 1; strings.HasPrefix(want, hostPrefix) && i < maxCookieChunks; i++ {
-			next := firstCookie(jar, chunkName(want, i))
-			if next == "" {
-				break
-			}
-			v += next
-		}
-		return v
 	}
 	return ""
+}
+
+// CookieNamed is the value of the cookie called name in the Cookie header, its pieces
+// joined when the name is one that is written in pieces. It is for a service that keeps
+// the token under a name of its own.
+func CookieNamed(h Headers, name string) string {
+	if h == nil {
+		return ""
+	}
+	return cookieNamed(h.Get("Cookie"), name)
+}
+
+func cookieNamed(jar, name string) string {
+	v := firstCookie(jar, name)
+	if v == "" {
+		return ""
+	}
+	for i := 1; pieced(name) && i < maxCookieChunks; i++ {
+		next := firstCookie(jar, chunkName(name, i))
+		if next == "" {
+			break
+		}
+		v += next
+	}
+	return v
 }
 
 // firstCookie is the first value the Cookie header carries under name.

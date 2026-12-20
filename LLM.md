@@ -32,11 +32,13 @@ RS256/ES256 for a caller that names `WithLegacyClassicalCrypto()`, and the retir
 max(4 TTLs, 1 h) is not served, so a key IAM removed stops verifying when the publisher
 stays down.
 
-A token is about 5.5 KB, over the 4096 bytes a browser keeps per cookie. `edge.Cookies`
-stores it under a `__Host-` name in pieces (`name`, `name.1`, ...) and `edge.Cookie` joins
-them; an unprefixed name is read whole, because a sibling host can set one, so `edge.Cookies`
-returns nil for a token that needs two pieces under one and the writer refuses the sign-in.
-Every writer of a session cookie that holds an IAM token uses a `__Host-` name.
+A token is about 5.5 KB, over the 4096 bytes a browser keeps per cookie. `edge.Cookies` stores it
+in pieces (`name`, `name.1`, ...) and `edge.Cookie` / `edge.CookieNamed` join them, under a
+`__Host-` name (Secure, Path=/, no Domain) or a `__Secure-` name (Secure, a Domain allowed, for a
+session that spans the subdomains of one site). An unprefixed name is read whole, because a sibling
+host can set one, so `edge.Cookies` returns nil for a token that needs two pieces under one, and for a
+cookie whose attributes its prefix forbids (a browser drops those without a word); the writer
+refuses the sign-in. Every writer of a session cookie that holds an IAM token uses a prefixed name.
 
 ## Runner — a program that holds an org's admin role
 

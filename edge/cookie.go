@@ -10,9 +10,12 @@ import (
 // browser drops a cookie whose name and value together pass 4096 bytes, silently,
 // so a session that stored the token in one cookie signs in and is signed out again
 // on the next request. A token that does not fit is split across cookies named
-// name, name.1, name.2 ... and [Cookie] joins them. Only a __Host- name is split: the
-// browser refuses a Domain-scoped cookie of that prefix, so a sibling host cannot add
-// a piece to a session it does not own.
+// name, name.1, name.2 ... and [Cookie] joins them. Only a name that carries a browser-
+// enforced prefix is split: __Host- (Secure, Path=/, no Domain, so a sibling host cannot
+// shadow it or add a piece to a session it does not own) or __Secure- (Secure, any Domain,
+// for a session that spans the subdomains of one site; a sibling host that can set a
+// cookie there can already replace the session, and a piece it adds makes the signature
+// fail).
 const (
 	// maxCookieValue is the most one cookie carries: under the 4096-byte limit with
 	// room for the name and a long one at that.
@@ -20,10 +23,27 @@ const (
 	// maxCookieChunks bounds how many pieces are read or expired, so a request
 	// cannot make the edge walk an unbounded jar.
 	maxCookieChunks = 8
-	// hostPrefix is the cookie-name prefix a browser enforces: Secure, Path=/, no
-	// Domain. Only such a name is written or read in pieces.
-	hostPrefix = "__Host-"
+	// hostPrefix and securePrefix are the cookie-name prefixes a browser enforces.
+	hostPrefix   = "__Host-"
+	securePrefix = "__Secure-"
 )
+
+// pieced reports whether a cookie of this name is written and read in pieces.
+func pieced(name string) bool {
+	return strings.HasPrefix(name, hostPrefix) || strings.HasPrefix(name, securePrefix)
+}
+
+// valid reports whether c carries what the browser requires of its name's prefix: a
+// cookie that does not is silently dropped, so a writer is told here instead.
+func valid(c http.Cookie) bool {
+	switch {
+	case strings.HasPrefix(c.Name, hostPrefix):
+		return c.Secure && c.Path == "/" && c.Domain == ""
+	case strings.HasPrefix(c.Name, securePrefix):
+		return c.Secure
+	}
+	return true
+}
 
 // chunkName is the name of piece i of the cookie base. Piece 0 keeps the name, so a
 // one-piece token is the cookie a client already sets and reads.
@@ -41,14 +61,18 @@ func chunkName(base string, i int) string {
 //
 // A token too long for maxCookieChunks pieces returns nil: it is not stored, and the
 // caller refuses the sign-in rather than keep half a credential. So does a token that
-// needs more than one piece under a name that does not begin with __Host-: [Cookie]
-// reads one piece of such a name and no more, so the pieces would be written and
-// never joined.
+// needs more than one piece under a name with neither prefix: [Cookie] reads one piece
+// of such a name and no more, so the pieces would be written and never joined. So does
+// a cookie whose attributes its prefix forbids (__Host- with a Domain, either prefix
+// without Secure), which a browser would drop without a word.
 func Cookies(c http.Cookie, token string, r *http.Request) []*http.Cookie {
+	if !valid(c) {
+		return nil
+	}
 	var out []*http.Cookie
 	n := 0
 	for rest := token; rest != ""; n++ {
-		if n == maxCookieChunks || (n == 1 && !strings.HasPrefix(c.Name, hostPrefix)) {
+		if n == maxCookieChunks || (n == 1 && !pieced(c.Name)) {
 			return nil
 		}
 		piece := rest
