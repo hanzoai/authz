@@ -54,14 +54,24 @@ func ParsePath(s string) (Path, error) {
 	if s == "" {
 		return nil, fmt.Errorf("authz: empty path")
 	}
-	p := Path(strings.Split(s, "/"))
-	for _, seg := range p {
+	n := strings.Count(s, "/") + 1
+	p := make(Path, n)
+	hasUnsafe := HasUnsafeRune(s)
+	rest := s
+	for i := range n {
+		var seg string
+		if j := strings.IndexByte(rest, '/'); j >= 0 {
+			seg, rest = rest[:j], rest[j+1:]
+		} else {
+			seg, rest = rest, ""
+		}
 		if seg == "" {
 			return nil, fmt.Errorf("authz: path %q: empty segment", s)
 		}
-		if HasUnsafeRune(seg) {
+		if hasUnsafe && HasUnsafeRune(seg) {
 			return nil, fmt.Errorf("authz: path %q: segment %q is not an injective identifier", s, seg)
 		}
+		p[i] = seg
 	}
 	return p, nil
 }
@@ -104,8 +114,14 @@ const (
 // VerbOf maps an HTTP method onto the verb it performs. It is the ONE mapping, so
 // a caller can never disagree with IAM about whether a method writes.
 func VerbOf(method string) Verb {
-	switch strings.ToUpper(strings.TrimSpace(method)) {
+	switch method {
 	case "GET", "HEAD":
+		return Read
+	case "POST", "PUT", "PATCH", "DELETE", "":
+		return Write
+	}
+	m := strings.TrimSpace(method)
+	if strings.EqualFold(m, "GET") || strings.EqualFold(m, "HEAD") {
 		return Read
 	}
 	return Write
@@ -137,17 +153,50 @@ const (
 // vocabulary IAM controls, unlike an org, which is a tenant-chosen identifier and
 // is therefore compared verbatim. An unknown role admits nothing.
 func (r Role) Admits(v Verb) bool {
-	switch r.Norm() {
+	switch r {
 	case Member:
 		return v == Read
 	case Admin, Owner:
 		return v == Read || v == Write
+	case "":
+		return false
+	}
+	s := strings.TrimSpace(string(r))
+	switch len(s) {
+	case 6:
+		if strings.EqualFold(s, "member") {
+			return v == Read
+		}
+	case 5:
+		if strings.EqualFold(s, "admin") || strings.EqualFold(s, "owner") {
+			return v == Read || v == Write
+		}
 	}
 	return false
 }
 
 // Norm is r in the vocabulary's one spelling: lower case, no surrounding space.
-func (r Role) Norm() Role { return Role(strings.ToLower(strings.TrimSpace(string(r)))) }
+func (r Role) Norm() Role {
+	switch r {
+	case Member, Admin, Owner, "":
+		return r
+	}
+	s := strings.TrimSpace(string(r))
+	switch len(s) {
+	case 6:
+		if strings.EqualFold(s, "member") {
+			return Member
+		}
+	case 5:
+		if strings.EqualFold(s, "admin") {
+			return Admin
+		}
+		if strings.EqualFold(s, "owner") {
+			return Owner
+		}
+	}
+	return Role(strings.ToLower(s))
+}
 
 // Is reports whether r is want, spelled any way the vocabulary folds.
 func (r Role) Is(want Role) bool { return r.Norm() == want }
@@ -167,26 +216,28 @@ type Grant struct {
 	Expiry time.Time
 }
 
-// admits reports whether g authorizes v on target at the instant now.
-func (g Grant) admits(v Verb, target Path, now time.Time) bool {
-	if !g.Expiry.IsZero() && !now.Before(g.Expiry) {
-		return false
-	}
-	return g.Role.Admits(v) && g.Scope.Covers(target)
-}
-
 // Can reports whether subject may v on target under grants — the ONE predicate.
 //
 // True iff some grant held by subject has a scope covering target and a role
 // admitting v. Fails closed: no subject, no target, or no covering grant is a
 // denial, so an empty grant set authorizes nothing.
 func Can(subject string, v Verb, target Path, grants []Grant) bool {
-	if subject == "" || len(target) == 0 {
+	if subject == "" || len(target) == 0 || len(grants) == 0 {
 		return false
 	}
-	now := time.Now()
-	for _, g := range grants {
-		if g.Subject == subject && g.admits(v, target, now) {
+	var now time.Time
+	for i := range grants {
+		g := &grants[i]
+		if g.Subject != subject || !g.Role.Admits(v) || !g.Scope.Covers(target) {
+			continue
+		}
+		if g.Expiry.IsZero() {
+			return true
+		}
+		if now.IsZero() {
+			now = time.Now()
+		}
+		if now.Before(g.Expiry) {
 			return true
 		}
 	}

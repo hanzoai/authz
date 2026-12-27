@@ -33,14 +33,26 @@ import (
 // here, because the grant SET belongs to IAM — IAM signs it, so IAM owns it, and a
 // second writable copy behind this surface would be a second source of truth for
 // who may do what.
+type healthResp struct {
+	Status  string `json:"status"`
+	Service string `json:"service"`
+}
+
+type checkResp struct {
+	Allow   bool   `json:"allow"`
+	Subject string `json:"subject"`
+	Verb    string `json:"verb"`
+	Path    string `json:"path"`
+}
+
 func Use(app *zip.App, logger luxlog.Logger) error {
 	logger = logger.New("subsystem", "authz")
 
 	app.Raw(http.MethodGet, "/v1/authz/health", func(c *zip.Ctx) error {
-		return c.JSON(http.StatusOK, map[string]any{"status": "ok", "service": "authz"})
+		return c.JSON(http.StatusOK, healthResp{Status: "ok", Service: "authz"})
 	})
 	app.Raw(http.MethodGet, "/v1/authz/readyz", func(c *zip.Ctx) error {
-		return c.JSON(http.StatusOK, map[string]any{"status": "ready", "service": "authz"})
+		return c.JSON(http.StatusOK, healthResp{Status: "ready", Service: "authz"})
 	})
 
 	// POST /v1/authz/check — {subject, verb, path, grants} -> {allow}.
@@ -94,11 +106,11 @@ func Use(app *zip.App, logger luxlog.Logger) error {
 				Expiry:  g.Expiry,
 			})
 		}
-		return c.JSON(http.StatusOK, map[string]any{
-			"allow":   authz.Can(req.Subject, authz.Verb(req.Verb), target, grants),
-			"subject": req.Subject,
-			"verb":    req.Verb,
-			"path":    target.String(),
+		return c.JSON(http.StatusOK, checkResp{
+			Allow:   authz.Can(req.Subject, authz.Verb(req.Verb), target, grants),
+			Subject: req.Subject,
+			Verb:    req.Verb,
+			Path:    req.Path,
 		})
 	})
 

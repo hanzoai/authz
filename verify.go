@@ -12,7 +12,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -38,6 +37,20 @@ var pqAlgs = []string{AlgMLDSA65}
 
 // legacyClassicalAlgs are admitted ONLY when a caller passes WithLegacyClassicalCrypto.
 var legacyClassicalAlgs = []string{"RS256", "RS512", "ES256", "ES384", "ES512"}
+
+var (
+	pqAndLegacyAlgs = slices.Concat(pqAlgs, legacyClassicalAlgs)
+	pqParser        = jwt.NewParser(
+		jwt.WithValidMethods(pqAlgs),
+		jwt.WithExpirationRequired(),
+		jwt.WithLeeway(leeway),
+	)
+	legacyParser = jwt.NewParser(
+		jwt.WithValidMethods(pqAndLegacyAlgs),
+		jwt.WithExpirationRequired(),
+		jwt.WithLeeway(leeway),
+	)
+)
 
 // VerifyOption configures optional verification behavior on Verify and edge.NewVerifier.
 type VerifyOption func(*verifyConfig)
@@ -115,12 +128,12 @@ func Verify(token string, keys Keys, issuers []string, opts ...VerifyOption) (*C
 			opt(&cfg)
 		}
 	}
-	validAlgs := pqAlgs
+	parser := pqParser
 	if cfg.allowLegacyClassical {
-		validAlgs = append(slices.Clone(pqAlgs), legacyClassicalAlgs...)
+		parser = legacyParser
 	}
 	var c Claims
-	_, err := jwt.ParseWithClaims(token, &c, func(t *jwt.Token) (any, error) {
+	_, err := parser.ParseWithClaims(token, &c, func(t *jwt.Token) (any, error) {
 		kid, _ := t.Header["kid"].(string)
 		if kid == "" {
 			return nil, errors.New("authz: token names no key id")
@@ -129,16 +142,15 @@ func Verify(token string, keys Keys, issuers []string, opts ...VerifyOption) (*C
 		if len(found) == 0 {
 			return nil, fmt.Errorf("authz: no key for id %q", kid)
 		}
-		set := jwt.VerificationKeySet{}
-		for _, k := range found {
-			set.Keys = append(set.Keys, k)
+		if len(found) == 1 {
+			return found[0], nil
+		}
+		set := jwt.VerificationKeySet{Keys: make([]jwt.VerificationKey, len(found))}
+		for i, k := range found {
+			set.Keys[i] = k
 		}
 		return set, nil
-	},
-		jwt.WithValidMethods(validAlgs),
-		jwt.WithExpirationRequired(),
-		jwt.WithLeeway(leeway),
-	)
+	})
 	if err != nil {
 		return nil, fmt.Errorf("authz: %w", err)
 	}
@@ -155,10 +167,12 @@ func Verify(token string, keys Keys, issuers []string, opts ...VerifyOption) (*C
 // carries no claims and no signature to check, so it is resolved by IAM (which
 // holds the key) and never parsed here.
 func IsAPIKey(token string) bool {
-	for _, p := range []string{"hk-", "sk-", "pk-", "fw_", "hz_"} {
-		if strings.HasPrefix(token, p) {
-			return true
-		}
+	if len(token) < 3 {
+		return false
+	}
+	switch token[:3] {
+	case "hk-", "sk-", "pk-", "fw_", "hz_":
+		return true
 	}
 	return false
 }

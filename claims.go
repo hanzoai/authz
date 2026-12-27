@@ -327,15 +327,20 @@ func (c *Claims) Sudo() bool {
 // A machine that is no application — a runner, or a token IAM marks as a program —
 // opens its own org and no other: the role in its membership is not a person's.
 func (c *Claims) opens(m Membership) bool {
-	switch {
-	case IsDirectory(m.Org):
+	if IsDirectory(m.Org) {
 		return false
-	case m.Org == AdminOrg:
+	}
+	if m.Org == AdminOrg {
 		return c.Sudo()
-	case IsPlatformOrg(m.Org) && c.Machine() && c.App == nil:
-		return m.Org == c.Owner
-	case IsPlatformOrg(m.Org):
-		return c.Sudo() || (c.Machine() && m.Org == c.Owner) || m.Role.Admits(Write)
+	}
+	if isPlatformNonDir(m.Org) {
+		if c.Machine() {
+			if c.App == nil {
+				return m.Org == c.Owner
+			}
+			return m.Org == c.Owner || m.Role.Admits(Write)
+		}
+		return c.Sudo() || m.Role.Admits(Write)
 	}
 	return true
 }
@@ -372,8 +377,13 @@ func (c *Claims) OrgAdmin(org string) bool {
 // platform runs, the first org of their own. Empty when the set opens nothing, and
 // every org gate then fails closed.
 func (c *Claims) Default() string {
-	if t := c.Tenancy(); len(t) > 0 {
-		return t[0].Org
+	if c == nil {
+		return ""
+	}
+	for _, m := range c.Orgs {
+		if m.Org != "" && !HasUnsafeRune(m.Org) && c.opens(m) {
+			return m.Org
+		}
 	}
 	return ""
 }
@@ -387,8 +397,11 @@ func (c *Claims) Tenancy() []Membership {
 		return nil
 	}
 	var out []Membership
-	for _, m := range c.Orgs {
+	for i, m := range c.Orgs {
 		if m.Org != "" && !HasUnsafeRune(m.Org) && c.opens(m) {
+			if out == nil {
+				out = make([]Membership, 0, len(c.Orgs)-i)
+			}
 			out = append(out, m)
 		}
 	}
@@ -457,17 +470,16 @@ func (c *Claims) Location(selected string) Path {
 		return nil
 	}
 	org, _ := c.EffectiveOrg(selected)
-	p := Path{}
-	for _, seg := range []string{org, c.Workspace, c.Project} {
-		if seg == "" || HasUnsafeRune(seg) {
-			break
-		}
-		p = append(p, seg)
-	}
-	if len(p) == 0 {
+	if org == "" || HasUnsafeRune(org) {
 		return nil
 	}
-	return p
+	if c.Workspace == "" || HasUnsafeRune(c.Workspace) {
+		return Path{org}
+	}
+	if c.Project == "" || HasUnsafeRune(c.Project) {
+		return Path{org, c.Workspace}
+	}
+	return Path{org, c.Workspace, c.Project}
 }
 
 // UserID resolves the subject's stable identifier: `sub`, then the username,
@@ -476,12 +488,13 @@ func (c *Claims) UserID() string {
 	if c == nil {
 		return ""
 	}
-	for _, v := range []string{c.Subject, c.PreferredUsername, c.Name} {
-		if v = strings.TrimSpace(v); v != "" {
-			return v
-		}
+	if v := strings.TrimSpace(c.Subject); v != "" {
+		return v
 	}
-	return ""
+	if v := strings.TrimSpace(c.PreferredUsername); v != "" {
+		return v
+	}
+	return strings.TrimSpace(c.Name)
 }
 
 // Username is the IAM username — the half a wallet address is built from. It
@@ -509,11 +522,17 @@ func (c *Claims) Grants() []Grant {
 		return nil
 	}
 	out := make([]Grant, 0, len(c.Orgs))
-	for _, m := range c.Orgs {
+	var scopes []string
+	for i, m := range c.Orgs {
 		if m.Org == "" || HasUnsafeRune(m.Org) || !c.opens(m) {
 			continue
 		}
-		out = append(out, Grant{Subject: subject, Scope: Path{m.Org}, Role: m.Role})
+		if scopes == nil {
+			scopes = make([]string, 0, len(c.Orgs)-i)
+		}
+		idx := len(scopes)
+		scopes = append(scopes, m.Org)
+		out = append(out, Grant{Subject: subject, Scope: Path(scopes[idx : idx+1 : idx+1]), Role: m.Role})
 	}
 	return out
 }
@@ -535,7 +554,17 @@ func (c *Claims) Can(v Verb, target Path, grants []Grant) bool {
 		return true
 	}
 	subject := c.UserID()
-	return Can(subject, v, target, c.Grants()) || Can(subject, v, target, grants)
+	if subject == "" || len(target) == 0 {
+		return false
+	}
+	if org := target[0]; org != "" && !HasUnsafeRune(org) {
+		for _, m := range c.Orgs {
+			if m.Org == org && c.opens(m) && m.Role.Admits(v) {
+				return true
+			}
+		}
+	}
+	return Can(subject, v, target, grants)
 }
 
 // signingOwners are the reserved platform organizations that own token-signing
@@ -556,7 +585,7 @@ func SigningOwners() []string { return slices.Clone(signingOwners) }
 // the trust boundary the JWKS and token verification enforce, and the owner-pin a
 // capability is granted under.
 func IsSigningOwner(owner string) bool {
-	return slices.Contains(signingOwners, owner)
+	return owner == AdminOrg || owner == "built-in"
 }
 
 // serviceOrg is the system organization that owns service/app principals —
@@ -574,7 +603,7 @@ const serviceOrg = "app"
 // not a customer. Fail-closed by construction: an unknown org is NOT reserved, so
 // legitimate tenants are unaffected while every reserved org is refused.
 func IsReservedOrg(owner string) bool {
-	return IsSigningOwner(owner) || owner == serviceOrg
+	return owner == AdminOrg || owner == "built-in" || owner == serviceOrg
 }
 
 // platformOrgs are the orgs the platform runs under its own names: the brands,
@@ -611,10 +640,20 @@ func Directories() map[string]string { return maps.Clone(directories) }
 
 // IsDirectory reports whether org is a brand's directory.
 func IsDirectory(org string) bool {
-	for _, d := range directories {
-		if d == org {
-			return true
-		}
+	switch org {
+	case "hanzo-id", "lux-id", "zoo-id", "pars-id":
+		return true
+	}
+	return false
+}
+
+// isPlatformNonDir reports whether name is a reserved or platform-run org excluding directories.
+func isPlatformNonDir(name string) bool {
+	switch name {
+	case AdminOrg, "built-in", serviceOrg,
+		"hanzo", "lux", "zoo", "pars", "platform",
+		"hanzoai", "luxfi", "zooai", "hanzo-inc", "hanzo-apps", "hanzo-community":
+		return true
 	}
 	return false
 }
@@ -634,7 +673,14 @@ var heldOrgs = func() []string {
 // org (IsReservedOrg) or one of the held names. It is the ONE list IAM's
 // onboarding and seed and cloud's org creation read, so they cannot disagree.
 func IsHeldOrg(name string) bool {
-	return IsReservedOrg(name) || slices.Contains(heldOrgs, name)
+	if isPlatformNonDir(name) || IsDirectory(name) {
+		return true
+	}
+	switch name {
+	case "adnexus", "bootnode", "osage":
+		return true
+	}
+	return false
 }
 
 // IsPlatformOrg reports whether name is an org the platform itself runs: a
@@ -642,7 +688,7 @@ func IsHeldOrg(name string) bool {
 // org that is not one of these is a customer's (fundedOrgs), and its admins run it
 // as any customer's admins do.
 func IsPlatformOrg(name string) bool {
-	return IsReservedOrg(name) || slices.Contains(platformOrgs, name) || IsDirectory(name)
+	return isPlatformNonDir(name) || IsDirectory(name)
 }
 
 // HeldOrgs lists the held names beyond the reserved system orgs. It returns a copy.
@@ -658,7 +704,7 @@ var internalOrgs = []string{"z24", "zk"}
 // (IsHeldOrg) or one of internalOrgs. It is the ONE list a board reads to leave the
 // platform's own activity out of a customer figure.
 func IsInternalOrg(name string) bool {
-	return IsHeldOrg(name) || slices.Contains(internalOrgs, name)
+	return name == "z24" || name == "zk" || IsHeldOrg(name)
 }
 
 // InternalOrgs lists the internal orgs beyond the held ones. It returns a copy.
@@ -673,13 +719,18 @@ func InternalOrgs() []string { return slices.Clone(internalOrgs) }
 // tenants together is a cross-tenant read. Such an identifier grants NOTHING; it
 // is refused rather than cleaned, because cleaning IS the fold.
 func HasUnsafeRune(s string) bool {
-	for _, r := range s {
-		switch {
-		case r == ' ' || r == '\t' || r == '\n' || r == '\r':
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b < 0x80 {
+			if b <= 0x20 || b == 0x7f {
+				return true
+			}
+			continue
+		}
+		if b == 0xe2 && i+2 < len(s) && s[i+1] == 0x80 && s[i+2] >= 0x8b && s[i+2] <= 0x8d {
 			return true
-		case r < 0x20 || r == 0x7f:
-			return true
-		case r == 0x200b || r == 0x200c || r == 0x200d || r == 0xfeff:
+		}
+		if b == 0xef && i+2 < len(s) && s[i+1] == 0xbb && s[i+2] == 0xbf {
 			return true
 		}
 	}

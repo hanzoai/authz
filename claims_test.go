@@ -244,3 +244,83 @@ func TestAdminOrgMemberHoldsNoSudo(t *testing.T) {
 		}
 	}
 }
+
+func TestOrgPredicateTablesStayInSync(t *testing.T) {
+	for _, o := range signingOwners {
+		if !IsSigningOwner(o) || !IsReservedOrg(o) || !IsPlatformOrg(o) || !IsHeldOrg(o) || !IsInternalOrg(o) {
+			t.Errorf("signing owner %q failed predicate sync", o)
+		}
+	}
+	for _, o := range platformOrgs {
+		if !IsPlatformOrg(o) || !IsHeldOrg(o) || !IsInternalOrg(o) {
+			t.Errorf("platform org %q failed predicate sync", o)
+		}
+	}
+	for _, o := range fundedOrgs {
+		if IsPlatformOrg(o) || !IsHeldOrg(o) || !IsInternalOrg(o) {
+			t.Errorf("funded org %q failed predicate sync", o)
+		}
+	}
+	for _, d := range directories {
+		if !IsDirectory(d) || !IsPlatformOrg(d) || !IsHeldOrg(d) || !IsInternalOrg(d) {
+			t.Errorf("directory %q failed predicate sync", d)
+		}
+	}
+	for _, o := range heldOrgs {
+		if !IsHeldOrg(o) || !IsInternalOrg(o) {
+			t.Errorf("held org %q failed predicate sync", o)
+		}
+	}
+	for _, o := range internalOrgs {
+		if !IsInternalOrg(o) || IsHeldOrg(o) {
+			t.Errorf("internal org %q failed predicate sync", o)
+		}
+	}
+}
+
+func TestHasUnsafeRuneParity(t *testing.T) {
+	ref := func(s string) bool {
+		for _, r := range s {
+			switch {
+			case r == ' ' || r == '\t' || r == '\n' || r == '\r':
+				return true
+			case r < 0x20 || r == 0x7f:
+				return true
+			case r == 0x200b || r == 0x200c || r == 0x200d || r == 0xfeff:
+				return true
+			}
+		}
+		return false
+	}
+	cases := []string{
+		"", "acme", "acme-prod_01", "acme ", " acme", "acme\t", "acme\n", "acme\r",
+		"acme\x00", "acme\x1f", "acme\x7f", "acme\u200b", "acme\u200c", "acme\u200d",
+		"\ufeffacme", "café", "日本語", "acme—prod", "\xff\xfe", "\xe2\x80", "\xef\xbb",
+		"\xf0\xe2\x80\x8b", "\xe2\x80\x8a", "\xe2\x80\x8e",
+	}
+	for _, s := range cases {
+		if got, want := HasUnsafeRune(s), ref(s); got != want {
+			t.Errorf("HasUnsafeRune(%q) = %v, want %v", s, got, want)
+		}
+	}
+}
+
+func TestClaimsCanEntityDuplicateOrgsMatchesPrincipal(t *testing.T) {
+	c := &Claims{
+		Owner:             "acme",
+		PreferredUsername: "alice",
+		Orgs: []Membership{
+			{Org: "acme", Role: Member},
+			{Org: "beta", Role: Admin},
+			{Org: "beta", Role: Member}, // last entry wins in Principal().Orgs map
+		},
+	}
+	c.Subject = "uuid-alice"
+	e := Entity{Kind: "keys", Owner: "beta", Name: "k1"}
+	if c.CanEntity(Write, e, nil) != c.Principal().CanEntity(Write, e, nil) {
+		t.Fatal("Claims.CanEntity disagreed with Principal.CanEntity on duplicate org")
+	}
+	if c.CanEntity(Write, e, nil) {
+		t.Fatal("expected demoted duplicate org membership to deny write")
+	}
+}

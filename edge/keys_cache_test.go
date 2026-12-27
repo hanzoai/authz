@@ -117,3 +117,54 @@ func TestKeysSlowPublisherDoesNotStallCallers(t *testing.T) {
 		t.Fatalf("8 concurrent lookups took %v: fetches serialize", el)
 	}
 }
+
+func TestKeysConcurrentResolveHeldRefresh(t *testing.T) {
+	pkA, _ := mustMLDSAKey(t)
+	pkB, _ := mustMLDSAKey(t)
+	var rotated atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		set := []map[string]any{mldsaJWK("a", pkA)}
+		if rotated.Load() {
+			set = append(set, mldsaJWK("b", pkB))
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"keys": set})
+	}))
+	defer srv.Close()
+
+	defer edge.SetRefetchFloor(5 * time.Millisecond)()
+	keys := edge.NewKeys(srv.URL, 10*time.Millisecond)
+	if len(keys.Resolve("a")) != 1 {
+		t.Fatal("initial resolve failed")
+	}
+
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 200 {
+				if id == 0 && i == 50 {
+					rotated.Store(true)
+				}
+				if i%2 == 0 {
+					if len(keys.Resolve("a")) != 1 {
+						t.Errorf("Resolve(a) lost key")
+						return
+					}
+				} else {
+					if len(keys.Held("a")) != 1 {
+						t.Errorf("Held(a) lost key")
+						return
+					}
+				}
+				if i == 100 {
+					time.Sleep(15 * time.Millisecond)
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	if len(keys.Resolve("b")) != 1 {
+		t.Fatal("rotated key b did not resolve")
+	}
+}

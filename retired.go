@@ -16,6 +16,7 @@
 package authz
 
 import (
+	"bytes"
 	"crypto"
 	"crypto/mldsa"
 	"encoding/json"
@@ -25,6 +26,11 @@ import (
 	"strings"
 
 	"github.com/golang-jwt/jwt/v5"
+)
+
+var (
+	algRetiredBytes  = []byte(algRetired)
+	retiredValidator = jwt.NewValidator(jwt.WithExpirationRequired(), jwt.WithLeeway(leeway))
 )
 
 // algRetired is the JWS `alg` of the first spelling.
@@ -39,8 +45,25 @@ func retiredHeader(token string) (kid string, ok bool) {
 	if i <= 0 {
 		return "", false
 	}
-	raw, err := b64.DecodeString(token[:i])
-	if err != nil {
+	var stack [256]byte
+	var raw []byte
+	if n := b64.DecodedLen(i); n <= len(stack) {
+		written, err := b64.Decode(stack[:n], []byte(token[:i]))
+		if err != nil {
+			return "", false
+		}
+		raw = stack[:written]
+	} else {
+		var err error
+		raw, err = b64.DecodeString(token[:i])
+		if err != nil {
+			return "", false
+		}
+	}
+	// Fast skip for all registered ML-DSA-65 / classical tokens: if neither the
+	// literal retired alg nor a JSON escape appears in the header bytes, h["alg"]
+	// cannot equal "MLDSA65".
+	if !bytes.Contains(raw, algRetiredBytes) && bytes.IndexByte(raw, '\\') < 0 {
 		return "", false
 	}
 	// A map, not a struct: encoding/json matches struct fields to keys without regard
@@ -65,11 +88,20 @@ func verifyRetired(token, kid string, keys Keys, issuers []string) (*Claims, err
 	if kid == "" {
 		return nil, errors.New("authz: token names no key id")
 	}
-	parts := strings.Split(token, ".")
-	if len(parts) != 3 {
+	dot1 := strings.IndexByte(token, '.')
+	if dot1 < 0 {
 		return nil, errors.New("authz: token is not a compact JWS")
 	}
-	sig, err := b64.DecodeString(parts[2])
+	rest := token[dot1+1:]
+	dot2Rel := strings.IndexByte(rest, '.')
+	if dot2Rel < 0 {
+		return nil, errors.New("authz: token is not a compact JWS")
+	}
+	sigPart := rest[dot2Rel+1:]
+	if strings.IndexByte(sigPart, '.') >= 0 {
+		return nil, errors.New("authz: token is not a compact JWS")
+	}
+	sig, err := b64.DecodeString(sigPart)
 	if err != nil {
 		return nil, errors.New("authz: token signature is not base64url")
 	}
@@ -77,14 +109,14 @@ func verifyRetired(token, kid string, keys Keys, issuers []string) (*Claims, err
 	if len(found) == 0 {
 		return nil, fmt.Errorf("authz: no key for id %q", kid)
 	}
-	input := parts[0] + "." + parts[1]
+	input := token[:dot1+1+dot2Rel]
 	if !slices.ContainsFunc(found, func(k crypto.PublicKey) bool {
 		pk, ok := k.(*mldsa.PublicKey)
 		return ok && SigningMethodMLDSA65.Verify(input, sig, pk) == nil
 	}) {
 		return nil, errors.New("authz: token signature is invalid")
 	}
-	payload, err := b64.DecodeString(parts[1])
+	payload, err := b64.DecodeString(rest[:dot2Rel])
 	if err != nil {
 		return nil, errors.New("authz: token claims are not base64url")
 	}
@@ -92,7 +124,7 @@ func verifyRetired(token, kid string, keys Keys, issuers []string) (*Claims, err
 	if err := json.Unmarshal(payload, &c); err != nil {
 		return nil, errors.New("authz: token claims are not JSON")
 	}
-	if err := jwt.NewValidator(jwt.WithExpirationRequired(), jwt.WithLeeway(leeway)).Validate(&c); err != nil {
+	if err := retiredValidator.Validate(&c); err != nil {
 		return nil, fmt.Errorf("authz: %w", err)
 	}
 	if !slices.Contains(issuers, c.Issuer) {

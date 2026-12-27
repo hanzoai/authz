@@ -2,7 +2,6 @@ package edge
 
 import (
 	"net/http"
-	"strconv"
 	"strings"
 )
 
@@ -45,13 +44,15 @@ func valid(c http.Cookie) bool {
 	return true
 }
 
+var chunkSuffixes = [maxCookieChunks]string{"", ".1", ".2", ".3", ".4", ".5", ".6", ".7"}
+
 // chunkName is the name of piece i of the cookie base. Piece 0 keeps the name, so a
 // one-piece token is the cookie a client already sets and reads.
 func chunkName(base string, i int) string {
 	if i == 0 {
 		return base
 	}
-	return base + "." + strconv.Itoa(i)
+	return base + chunkSuffixes[i]
 }
 
 // Cookies returns the cookies that store token under c.Name, each carrying c's
@@ -69,12 +70,19 @@ func Cookies(c http.Cookie, token string, r *http.Request) []*http.Cookie {
 	if !valid(c) {
 		return nil
 	}
+	capHint := (len(token) + maxCookieValue - 1) / maxCookieValue
+	if capHint > maxCookieChunks {
+		return nil
+	}
+	if capHint > 1 && !pieced(c.Name) {
+		return nil
+	}
 	var out []*http.Cookie
+	if capHint > 0 {
+		out = make([]*http.Cookie, 0, capHint)
+	}
 	n := 0
 	for rest := token; rest != ""; n++ {
-		if n == maxCookieChunks || (n == 1 && !pieced(c.Name)) {
-			return nil
-		}
 		piece := rest
 		if len(piece) > maxCookieValue {
 			piece = piece[:maxCookieValue]
@@ -94,7 +102,7 @@ func Expired(c http.Cookie, r *http.Request) []*http.Cookie {
 }
 
 func expired(c http.Cookie, r *http.Request, from int) []*http.Cookie {
-	if r == nil {
+	if r == nil || len(r.Header["Cookie"]) == 0 {
 		return nil
 	}
 	var out []*http.Cookie

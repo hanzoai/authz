@@ -20,12 +20,30 @@
 package edge
 
 import (
+	"bytes"
 	"encoding/base64"
+	"net/http"
 	"net/textproto"
 	"strings"
 
 	"hanzo.ai/authz"
 )
+
+var (
+	canonHeaderOrg          = textproto.CanonicalMIMEHeaderKey(authz.HeaderOrg)
+	canonHeaderUserAdmin    = textproto.CanonicalMIMEHeaderKey(authz.HeaderUserAdmin)
+	canonHeaderUserOrgAdmin = textproto.CanonicalMIMEHeaderKey(authz.HeaderUserOrgAdmin)
+	canonicalHeaders        = canonicalizeAll(authz.Headers)
+	canonicalRetired        = canonicalizeAll(authz.Retired)
+)
+
+func canonicalizeAll(names []string) []string {
+	out := make([]string, len(names))
+	for i, n := range names {
+		out[i] = textproto.CanonicalMIMEHeaderKey(n)
+	}
+	return out
+}
 
 // Headers is the header set an edge rewrites. It is the smallest surface the rules
 // below use, so a transport qualifies by having it rather than by being named here:
@@ -82,6 +100,21 @@ func Strip(h Headers) (claimedOrg string) {
 	if h == nil {
 		return ""
 	}
+	if hh, ok := h.(http.Header); ok {
+		if vals := hh[canonHeaderOrg]; len(vals) > 0 {
+			claimedOrg = vals[0]
+			if authz.HasUnsafeRune(claimedOrg) {
+				claimedOrg = ""
+			}
+		}
+		for _, name := range canonicalHeaders {
+			delete(hh, name)
+		}
+		for _, name := range canonicalRetired {
+			delete(hh, name)
+		}
+		return claimedOrg
+	}
 	claimedOrg = h.Get(authz.HeaderOrg)
 	if authz.HasUnsafeRune(claimedOrg) {
 		claimedOrg = "" // not an injective identifier: it grants nothing
@@ -99,11 +132,25 @@ func Strip(h Headers) (claimedOrg string) {
 // counterpart: one deletes what a client claimed, the other writes what a token
 // proved.
 func Apply(h Headers, cl *authz.Claims, selected string, at *authz.Grant) {
-	if h == nil {
+	if h == nil || cl == nil {
 		return
 	}
-	for _, m := range Render(cl, selected, at) {
-		h.Set(m.Name, m.Value)
+	buf, n := render(cl, selected, at)
+	if hh, ok := h.(http.Header); ok {
+		for i := range n {
+			m := buf[i]
+			name := m.Name
+			if name == authz.HeaderUserAdmin {
+				name = canonHeaderUserAdmin
+			} else if name == authz.HeaderUserOrgAdmin {
+				name = canonHeaderUserOrgAdmin
+			}
+			hh[name] = []string{m.Value}
+		}
+		return
+	}
+	for i := range n {
+		h.Set(buf[i].Name, buf[i].Value)
 	}
 }
 
@@ -143,55 +190,40 @@ func Render(cl *authz.Claims, selected string, at *authz.Grant) []Header {
 	if cl == nil {
 		return nil
 	}
+	buf, n := render(cl, selected, at)
+	out := make([]Header, n)
+	copy(out, buf[:n])
+	return out
+}
+
+func render(cl *authz.Claims, selected string, at *authz.Grant) (buf [13]Header, n int) {
 	effective, _ := cl.EffectiveOrg(selected)
 
-	out := make([]Header, 0, 10)
 	set := func(name, v string) {
 		if v != "" {
-			out = append(out, Header{name, v})
+			buf[n] = Header{name, v}
+			n++
 		}
 	}
 	set(authz.HeaderOrg, effective)
-	// The subject's own org, from their membership — NOT the `owner` claim, which
-	// carries the org of whichever APPLICATION minted the token.
 	set(authz.HeaderUserOwner, cl.Home())
 
-	// The sub-scopes are rendered per CLAIM, each its own scalar and each refused if it
-	// is not an injective identifier.
-	//
-	// Deliberately NOT assembled from [Claims.Location]: a project may sit directly
-	// under an org (IAM emits `project` today and no `workspace` at all), and a
-	// Location — which needs each segment's parent to be a path at all — would
-	// suppress the project header entirely and silently drop a scope that works now.
-	// The two answer different questions: these headers say WHICH project, Location
-	// says what path the token names. A consumer that wants the path reads
-	// HeaderScope, which carries the RESOLVED one; assembling a path out of these
-	// scalars is what would let a workspace and a project of the same name collide.
-	for name, seg := range map[string]string{
-		authz.HeaderWorkspace: cl.Workspace,
-		authz.HeaderProject:   cl.Project,
-	} {
-		if !authz.HasUnsafeRune(seg) {
-			set(name, seg)
-		}
+	if cl.Workspace != "" && !authz.HasUnsafeRune(cl.Workspace) {
+		set(authz.HeaderWorkspace, cl.Workspace)
 	}
-	set(authz.HeaderUser, cl.UserID())
+	if cl.Project != "" && !authz.HasUnsafeRune(cl.Project) {
+		set(authz.HeaderProject, cl.Project)
+	}
+	userID := cl.UserID()
+	set(authz.HeaderUser, userID)
 	set(authz.HeaderUserName, cl.Username())
 	set(authz.HeaderUserEmail, cl.Email)
-	// Rendered ONLY when the issuer asserted it, so absence keeps meaning "not
-	// verified" on this side of the edge exactly as it does in the token. Stripping
-	// the header without re-stamping it (Strip iterates authz.Headers, which now
-	// includes this one) would make every gateway-routed caller read as unverified —
-	// fail-closed, and therefore silent: nothing breaks, money simply stops.
 	if cl.EmailVerified {
 		set(authz.HeaderUserEmailVerified, "true")
 	}
 	set(authz.HeaderBillingAccount, cl.BillingAccount)
 
-	// The resolved LOCATION travels, not the grant set: the edge resolves once and
-	// renders the outcome, so the token stays constant-size and no decision behind the
-	// edge performs I/O. A grant belonging to another subject is not rendered.
-	if at != nil && at.Subject == cl.UserID() && len(at.Scope) > 0 {
+	if at != nil && at.Subject == userID && len(at.Scope) > 0 {
 		set(authz.HeaderScope, at.Scope.String())
 		set(authz.HeaderScopeRole, string(at.Role))
 	}
@@ -202,18 +234,27 @@ func Render(cl *authz.Claims, selected string, at *authz.Grant) []Header {
 	if cl.OrgAdmin(effective) {
 		set(authz.HeaderUserOrgAdmin, "true")
 	}
-	return out
+	return buf, n
 }
 
 // Token extracts the credential a request carries, from — in order — an
 // Authorization or X-Authorization Bearer, HTTP Basic (the password, which is how a
 // .netrc credential reaches a proxy), then a session cookie.
 func Token(h Headers) string {
-	if t := Bearer(h); t != "" {
-		return t
+	if h == nil {
+		return ""
 	}
-	if t := Basic(h); t != "" {
-		return t
+	if auth := h.Get("Authorization"); auth != "" {
+		if t := parseBearer(auth); t != "" {
+			return t
+		}
+		if t := parseBasic(auth); t != "" {
+			return t
+		}
+	} else if xauth := h.Get("X-Authorization"); xauth != "" {
+		if t := parseBearer(xauth); t != "" {
+			return t
+		}
 	}
 	return Cookie(h)
 }
@@ -227,6 +268,10 @@ func Bearer(h Headers) string {
 	if auth == "" {
 		auth = h.Get("X-Authorization")
 	}
+	return parseBearer(auth)
+}
+
+func parseBearer(auth string) string {
 	scheme, rest, ok := strings.Cut(auth, " ")
 	if !ok || !strings.EqualFold(scheme, "Bearer") {
 		return ""
@@ -246,36 +291,44 @@ func Basic(h Headers) string {
 	if h == nil {
 		return ""
 	}
-	scheme, rest, ok := strings.Cut(h.Get("Authorization"), " ")
+	return parseBasic(h.Get("Authorization"))
+}
+
+func parseBasic(auth string) string {
+	scheme, rest, ok := strings.Cut(auth, " ")
 	if !ok || !strings.EqualFold(scheme, "Basic") {
 		return ""
 	}
-	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(rest))
-	if err != nil {
+	rest = strings.TrimSpace(rest)
+	var stack [256]byte
+	var raw []byte
+	if n := base64.StdEncoding.DecodedLen(len(rest)); n <= len(stack) {
+		written, err := base64.StdEncoding.Decode(stack[:n], []byte(rest))
+		if err != nil {
+			return ""
+		}
+		raw = stack[:written]
+	} else {
+		var err error
+		raw, err = base64.StdEncoding.DecodeString(rest)
+		if err != nil {
+			return ""
+		}
+	}
+	sep := bytes.IndexByte(raw, ':')
+	if sep < 0 {
 		return ""
 	}
-	user, pass, ok := strings.Cut(string(raw), ":")
-	if !ok {
-		return ""
+	if pass := raw[sep+1:]; len(pass) > 0 {
+		return string(pass)
 	}
-	if pass != "" {
-		return pass
-	}
-	return user
+	return string(raw[:sep])
 }
 
-// cookieNames are the session cookies a first-party sign-in mints, most trustworthy
-// first.
-//
-// __Host-hanzo_iam_token leads and is the name to mint: the __Host- prefix is
-// browser-enforced, so such a cookie may only be set Secure, Path=/, and WITHOUT a
-// Domain attribute — a sibling host cannot set a Domain-scoped cookie of the same
-// name to shadow it. The unprefixed names stay for clients that already mint them,
-// and are read only when no un-shadowable cookie is present.
-var cookieNames = []string{
-	"__Host-hanzo_iam_token", "__Secure-hanzo_iam_token", "hanzo_iam_token",
-	"iam_access_token", "access_token", "hanzo_token",
-}
+const (
+	cookieHost   = "__Host-hanzo_iam_token"
+	cookieSecure = "__Secure-hanzo_iam_token"
+)
 
 // Cookie extracts an access token from the session cookie names a first-party
 // sign-in mints.
@@ -297,9 +350,95 @@ func Cookie(h Headers) string {
 	if jar == "" {
 		return ""
 	}
-	for _, want := range cookieNames {
-		if v := cookieNamed(jar, want); v != "" {
-			return v
+	var hostPieces [maxCookieChunks]string
+	var securePieces [maxCookieChunks]string
+	var plain [4]string // hanzo_iam_token, iam_access_token, access_token, hanzo_token
+
+	for rest := jar; rest != ""; {
+		var pair string
+		if i := strings.IndexByte(rest, ';'); i >= 0 {
+			pair, rest = rest[:i], rest[i+1:]
+		} else {
+			pair, rest = rest, ""
+		}
+		pair = trimLeadingASCIISpace(pair)
+		eq := strings.IndexByte(pair, '=')
+		if eq <= 0 {
+			continue
+		}
+		n := pair[:eq]
+		switch len(n) {
+		case len(cookieHost): // 22
+			if n == cookieHost && hostPieces[0] == "" {
+				if v := trimCookieValue(pair[eq+1:]); v != "" {
+					hostPieces[0] = v
+				}
+			}
+		case len(cookieSecure): // 24: __Secure-hanzo_iam_token OR __Host-hanzo_iam_token.<d>
+			if n == cookieSecure {
+				if securePieces[0] == "" {
+					if v := trimCookieValue(pair[eq+1:]); v != "" {
+						securePieces[0] = v
+					}
+				}
+			} else if n[len(cookieHost)] == '.' {
+				d := n[len(cookieHost)+1]
+				if d >= '1' && d <= '0'+maxCookieChunks-1 && n[:len(cookieHost)] == cookieHost {
+					idx := int(d - '0')
+					if hostPieces[idx] == "" {
+						if v := trimCookieValue(pair[eq+1:]); v != "" {
+							hostPieces[idx] = v
+						}
+					}
+				}
+			}
+		case len(cookieSecure) + 2: // 26: __Secure-hanzo_iam_token.<d>
+			if n[len(cookieSecure)] == '.' {
+				d := n[len(cookieSecure)+1]
+				if d >= '1' && d <= '0'+maxCookieChunks-1 && n[:len(cookieSecure)] == cookieSecure {
+					idx := int(d - '0')
+					if securePieces[idx] == "" {
+						if v := trimCookieValue(pair[eq+1:]); v != "" {
+							securePieces[idx] = v
+						}
+					}
+				}
+			}
+		case len("hanzo_iam_token"): // 15
+			if n == "hanzo_iam_token" && plain[0] == "" {
+				if v := trimCookieValue(pair[eq+1:]); v != "" {
+					plain[0] = v
+				}
+			}
+		case len("iam_access_token"): // 16
+			if n == "iam_access_token" && plain[1] == "" {
+				if v := trimCookieValue(pair[eq+1:]); v != "" {
+					plain[1] = v
+				}
+			}
+		case len("access_token"): // 12
+			if n == "access_token" && plain[2] == "" {
+				if v := trimCookieValue(pair[eq+1:]); v != "" {
+					plain[2] = v
+				}
+			}
+		case len("hanzo_token"): // 11
+			if n == "hanzo_token" && plain[3] == "" {
+				if v := trimCookieValue(pair[eq+1:]); v != "" {
+					plain[3] = v
+				}
+			}
+		}
+	}
+	if hostPieces[0] != "" {
+		return joinPieces(&hostPieces, true)
+	}
+	if securePieces[0] != "" {
+		return joinPieces(&securePieces, true)
+	}
+	for i := range plain {
+		if plain[i] != "" {
+			return plain[i]
 		}
 	}
 	return ""
@@ -316,36 +455,92 @@ func CookieNamed(h Headers, name string) string {
 }
 
 func cookieNamed(jar, name string) string {
-	v := firstCookie(jar, name)
-	if v == "" {
+	if jar == "" || name == "" {
 		return ""
 	}
-	for i := 1; pieced(name) && i < maxCookieChunks; i++ {
-		next := firstCookie(jar, chunkName(name, i))
-		if next == "" {
-			break
-		}
-		v += next
-	}
-	return v
-}
-
-// firstCookie is the first value the Cookie header carries under name. A name matches
-// byte for byte: only the space and tab that surround a pair are trimmed, as
-// net/http does, never the Unicode spaces strings.TrimSpace also strips. A browser
-// checks the __Host- and __Secure- prefix on the name it was given, so
-// "\u2000__Host-hanzo_iam_token" is a cookie any sibling origin may set; it is not
-// the cookie called __Host-hanzo_iam_token, and it must not be read as one.
-func firstCookie(jar, name string) string {
+	isPieced := pieced(name)
+	var pieces [maxCookieChunks]string
+	nameLen := len(name)
 	for rest := jar; rest != ""; {
 		var pair string
-		pair, rest, _ = strings.Cut(rest, ";")
-		n, value, ok := strings.Cut(textproto.TrimString(pair), "=")
-		if ok && n == name {
-			if v := strings.Trim(textproto.TrimString(value), `"`); v != "" {
-				return v
+		if i := strings.IndexByte(rest, ';'); i >= 0 {
+			pair, rest = rest[:i], rest[i+1:]
+		} else {
+			pair, rest = rest, ""
+		}
+		pair = trimLeadingASCIISpace(pair)
+		eq := strings.IndexByte(pair, '=')
+		if eq <= 0 {
+			continue
+		}
+		n := pair[:eq]
+		if len(n) == nameLen {
+			if n == name && pieces[0] == "" {
+				if v := trimCookieValue(pair[eq+1:]); v != "" {
+					if !isPieced {
+						return v
+					}
+					pieces[0] = v
+				}
+			}
+		} else if isPieced && len(n) == nameLen+2 && n[nameLen] == '.' {
+			d := n[nameLen+1]
+			if d >= '1' && d <= '0'+maxCookieChunks-1 && n[:nameLen] == name {
+				idx := int(d - '0')
+				if pieces[idx] == "" {
+					if v := trimCookieValue(pair[eq+1:]); v != "" {
+						pieces[idx] = v
+					}
+				}
 			}
 		}
 	}
-	return ""
+	return joinPieces(&pieces, isPieced)
+}
+
+func joinPieces(pieces *[maxCookieChunks]string, isPieced bool) string {
+	if pieces[0] == "" {
+		return ""
+	}
+	if !isPieced || pieces[1] == "" {
+		return pieces[0]
+	}
+	total := len(pieces[0])
+	count := 1
+	for count < maxCookieChunks && pieces[count] != "" {
+		total += len(pieces[count])
+		count++
+	}
+	var b strings.Builder
+	b.Grow(total)
+	for i := range count {
+		b.WriteString(pieces[i])
+	}
+	return b.String()
+}
+
+// trimLeadingASCIISpace strips only ASCII space and tab, matching net/http and
+// textproto.TrimString so a Unicode-spaced cookie name is never matched.
+func trimLeadingASCIISpace(s string) string {
+	i := 0
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+		i++
+	}
+	return s[i:]
+}
+
+func trimCookieValue(s string) string {
+	i := 0
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+		i++
+	}
+	j := len(s)
+	for j > i && (s[j-1] == ' ' || s[j-1] == '\t') {
+		j--
+	}
+	s = s[i:j]
+	if len(s) > 0 && (s[0] == '"' || s[len(s)-1] == '"') {
+		s = strings.Trim(s, `"`)
+	}
+	return s
 }

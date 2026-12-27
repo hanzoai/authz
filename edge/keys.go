@@ -19,6 +19,7 @@ import (
 	"math/big"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"hanzo.ai/authz"
@@ -132,16 +133,18 @@ func unsigned(s string) (*big.Int, bool) {
 // lived and a rotation is additive, so serving a slightly old set costs at most one
 // retry for a token signed under a brand-new key — where failing closed on every
 // token would be an outage.
+type keySnapshot struct {
+	byKid   map[string][]crypto.PublicKey
+	fetched time.Time // the last fetch that succeeded
+	tried   time.Time // the last fetch attempted, whether or not it succeeded
+}
+
 type Keys struct {
 	url    string
 	ttl    time.Duration
 	client *http.Client
 
-	mu      sync.RWMutex
-	byKid   map[string][]crypto.PublicKey
-	fetched time.Time // the last fetch that succeeded
-	tried   time.Time // the last fetch attempted, whether or not it succeeded
-
+	snap     atomic.Pointer[keySnapshot]
 	fetching sync.Mutex // one fetch at a time; held for the length of the request
 }
 
@@ -189,46 +192,48 @@ func (k *Keys) Resolve(kid string) []crypto.PublicKey {
 	if k == nil || kid == "" {
 		return nil
 	}
-	k.mu.RLock()
-	set, fetched, tried := k.byKid, k.fetched, k.tried
-	k.mu.RUnlock()
-
+	snap := k.snap.Load()
 	now := time.Now()
-	due := set == nil || now.Sub(fetched) >= k.ttl || set[kid] == nil
-	if due && now.Sub(tried) >= refetchFloor {
+	if snap != nil && snap.byKid != nil {
+		if keys := snap.byKid[kid]; keys != nil && now.Sub(snap.fetched) < k.ttl {
+			return keys
+		}
+	}
+	if snap == nil || now.Sub(snap.tried) >= refetchFloor {
 		if k.fetching.TryLock() {
 			k.refresh()
 			k.fetching.Unlock()
-		} else if set == nil {
+		} else if snap == nil || snap.byKid == nil {
 			k.fetching.Lock() // nothing to serve: wait for the fetch in flight
 			k.fetching.Unlock()
 		}
-		k.mu.RLock()
-		set, fetched = k.byKid, k.fetched
-		k.mu.RUnlock()
+		snap = k.snap.Load()
+		now = time.Now()
 	}
-	if set == nil || time.Since(fetched) >= k.maxStale() {
+	if snap == nil || snap.byKid == nil || now.Sub(snap.fetched) >= k.maxStale() {
 		return nil
 	}
-	return set[kid]
+	return snap.byKid[kid]
 }
 
 // refresh fetches the set unless another caller did within the floor. A failure
 // keeps the set already held and still starts the floor.
 func (k *Keys) refresh() {
-	k.mu.RLock()
-	tried := k.tried
-	k.mu.RUnlock()
-	if time.Since(tried) < refetchFloor {
+	prev := k.snap.Load()
+	if prev != nil && time.Since(prev.tried) < refetchFloor {
 		return
 	}
 	set, err := k.fetch()
-	k.mu.Lock()
-	k.tried = time.Now()
+	now := time.Now()
+	next := &keySnapshot{tried: now}
 	if err == nil {
-		k.byKid, k.fetched = set, k.tried
+		next.byKid = set
+		next.fetched = now
+	} else if prev != nil {
+		next.byKid = prev.byKid
+		next.fetched = prev.fetched
 	}
-	k.mu.Unlock()
+	k.snap.Store(next)
 }
 
 // Held returns the keys published under kid from the set already fetched, stale
@@ -240,12 +245,11 @@ func (k *Keys) Held(kid string) []crypto.PublicKey {
 	if k == nil || kid == "" {
 		return nil
 	}
-	k.mu.RLock()
-	defer k.mu.RUnlock()
-	if time.Since(k.fetched) >= k.maxStale() {
+	snap := k.snap.Load()
+	if snap == nil || snap.byKid == nil || time.Since(snap.fetched) >= k.maxStale() {
 		return nil
 	}
-	return k.byKid[kid]
+	return snap.byKid[kid]
 }
 
 // ParseJWKS parses a JWKS JSON document and indexes usable signing keys by kid.

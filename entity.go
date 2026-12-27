@@ -257,13 +257,17 @@ func (p *Principal) Holds(cap Cap, env Env) bool {
 	if p == nil {
 		return false
 	}
-	if p.App == nil {
+	return holdsApp(p.App, cap, env)
+}
+
+func holdsApp(app *App, cap Cap, env Env) bool {
+	if app == nil {
 		return true // not an app; the org policy decides
 	}
-	if !p.App.named() {
+	if !app.named() {
 		return false
 	}
-	if !IsSigningOwner(p.App.Owner) {
+	if !IsSigningOwner(app.Owner) {
 		return false
 	}
 	if cap.Env == "" || env == nil {
@@ -274,7 +278,7 @@ func (p *Principal) Holds(cap Cap, env Env) bool {
 		// splitting "a,,b" yields another, so without this an app whose name compared
 		// equal to "" held every capability off an UNSET allowlist — the failure
 		// direction this gate exists to make impossible.
-		if item = strings.TrimSpace(item); item != "" && item == p.App.Name {
+		if item = strings.TrimSpace(item); item != "" && item == app.Name {
 			return true
 		}
 	}
@@ -298,11 +302,17 @@ func (a *App) named() bool { return a != nil && a.Name != "" }
 // prefix rule the service-account names it reads obey. A person is never bound by
 // it, and so is never admitted by it.
 func (p *Principal) BoundTo(org string) bool {
-	if p == nil || p.App == nil || org == "" {
+	if p == nil {
 		return false
 	}
-	prefix := org + "-"
-	return len(p.App.Name) > len(prefix) && strings.HasPrefix(p.App.Name, prefix)
+	return boundToApp(p.App, org)
+}
+
+func boundToApp(app *App, org string) bool {
+	if app == nil || org == "" {
+		return false
+	}
+	return len(app.Name) > len(org)+1 && app.Name[len(org)] == '-' && strings.HasPrefix(app.Name, org)
 }
 
 // CanEntity reports whether p may v on the addressed registry row. The order IS
@@ -326,130 +336,112 @@ func (p *Principal) BoundTo(org string) bool {
 //
 // A confidential client sits outside all three: its authority is its capability
 // allowlist plus the self-read clauses, and nothing else.
+type orgLookup struct {
+	m map[string]Role
+	s []Membership
+}
+
+func (o orgLookup) get(org string) (Role, bool) {
+	if o.m != nil {
+		r, ok := o.m[org]
+		return r, ok
+	}
+	// Scan backwards so duplicate org entries match map construction (last wins).
+	for i := len(o.s) - 1; i >= 0; i-- {
+		if o.s[i].Org == org {
+			return o.s[i].Role, true
+		}
+	}
+	return "", false
+}
+
+const platformKMSSuffix = "-platform-kms"
+
 func (p *Principal) CanEntity(v Verb, e Entity, env Env) bool {
 	if p == nil {
 		return false
 	}
-	if p.Sudo {
+	return evalCanEntity(p.Org, p.User, p.Admin, p.Sudo, p.Machine, p.App, orgLookup{m: p.Orgs}, v, e, env)
+}
+
+func evalMemberOf(pOrg string, pAdmin, pSudo, pMachine bool, pApp *App, orgs orgLookup, org string) bool {
+	if org == "" {
+		return false
+	}
+	if org == AdminOrg || IsDirectory(org) {
+		return pSudo
+	}
+	if isPlatformNonDir(org) && !((pMachine || pApp != nil) && pOrg == org) {
+		return pSudo || evalAdminOf(pOrg, pAdmin, pSudo, pMachine, pApp, orgs, org)
+	}
+	if org == pOrg {
 		return true
 	}
-	if p.App.named() && v == Read {
-		// Its OWN application row, and no other. Reading its own registration is the
-		// ordinary bootstrap of an OIDC relying party — how a client discovers its cert,
-		// redirect URIs and enabled methods — and reveals nothing the holder of that
-		// client's credential does not already have.
-		//
-		// Narrow by construction, four ways at once: only an app principal, only a read
-		// (never a write to its own row, which would let a client widen its own redirect
-		// URIs or grants), only the applications kind, and only the exact (Owner, Name)
-		// pair the request authenticated as. Both halves must match, so this is
-		// self-read and not "apps may read applications": a sibling in the same org
-		// differs in name and stays refused, and admin/<app> vs <tenant>/<app> — the
-		// same name under a different owner — differs in owner, so neither direction of
-		// that collision is admitted.
-		if e.Kind == "applications" && e.Owner != "" && e.Owner == p.App.Owner && e.Name == p.App.Name {
+	_, ok := orgs.get(org)
+	return ok
+}
+
+func evalAdminOf(pOrg string, pAdmin, pSudo, pMachine bool, pApp *App, orgs orgLookup, org string) bool {
+	if org == "" || (pMachine && pApp == nil) {
+		return false
+	}
+	if org == AdminOrg || IsDirectory(org) {
+		return pSudo
+	}
+	if org == pOrg && pAdmin {
+		return true
+	}
+	r, _ := orgs.get(org)
+	return r.Admits(Write)
+}
+
+func evalCanEntity(pOrg, pUser string, pAdmin, pSudo, pMachine bool, pApp *App, orgs orgLookup, v Verb, e Entity, env Env) bool {
+	if pSudo {
+		return true
+	}
+	if pApp.named() && v == Read {
+		if e.Kind == "applications" && e.Owner != "" && e.Owner == pApp.Owner && e.Name == pApp.Name {
 			return true
 		}
-		// ...and the ONE signing cert that row references. A relying party cannot
-		// bootstrap without it: it reads its application, then the cert the application
-		// names, then initialises from that certificate — so granting only the
-		// application fixes one line and fails identically on the next.
-		//
-		// Scoped to the cert its OWN application names, never "apps may read certs": the
-		// name must equal the cert on the authenticated row, so an app cannot walk to
-		// another brand's signing cert. The owner half varies by CALLER — some send
-		// <servedOrg>/<name>, some hardcode the admin owner, a bare ?id= carries no owner
-		// at all — so all three shapes are admitted and the NAME is the whole gate. The
-		// read is masked anyway: what crosses the wire is the PUBLIC certificate this
-		// client already has to trust to verify our tokens.
-		if e.Kind == "certs" && p.App.Cert != "" && e.Name == p.App.Cert &&
-			(e.Owner == "" || e.Owner == p.App.Owner || e.Owner == p.Org) {
+		if e.Kind == "certs" && pApp.Cert != "" && e.Name == pApp.Cert &&
+			(e.Owner == "" || e.Owner == pApp.Owner || e.Owner == pOrg) {
 			return true
 		}
-		// An org's OWN PaaS machine identity may READ that org's projects, and nothing
-		// else. This is how cloud's platform resolves a tenant's projects from the
-		// canonical store here instead of a second embedded database — the split-brain
-		// where a project created in IAM was invisible to the PaaS and vice versa.
-		//
-		// Narrow the same four ways: only a read; only the projects kind; only the
-		// caller's OWN org, so one tenant's identity can never walk another's list; and
-		// only the identity the "<org>-platform-kms" contract names — the same string
-		// cloud recognises in order to DENY that principal platform sudo. The contract
-		// is the grant, stated once; no env allowlist to drift.
-		if e.Kind == "projects" && e.Owner != "" && e.Owner == p.Org &&
-			p.App.Name == p.Org+"-platform-kms" {
+		if e.Kind == "projects" && e.Owner != "" && e.Owner == pOrg &&
+			len(pApp.Name) == len(pOrg)+len(platformKMSSuffix) &&
+			strings.HasPrefix(pApp.Name, pOrg) &&
+			strings.HasSuffix(pApp.Name, platformKMSSuffix) {
 			return true
 		}
 	}
 	if IsReservedOrg(e.Owner) {
-		// The ONE exception to the reserved-owner gate is the tenant registry: every
-		// organization row is filed under the admin owner, but an org row is the
-		// TENANT'S own record, not platform trust material — a tenant reads its own org,
-		// its admin edits it, and an org-admin-capable confidential client manages orgs
-		// during onboarding. Certs, applications, providers and users under a reserved
-		// owner stay platform-sudo-only.
 		if e.Kind != "organizations" {
 			return false
 		}
-		if p.App != nil {
-			return p.Holds(CapOrgAdmin, env)
+		if pApp != nil {
+			return holdsApp(pApp, CapOrgAdmin, env)
 		}
-		// A person reads any org they BELONG to, and edits the ones they help run.
-		// Membership is the authority here, not the account's owner half: a person's
-		// account lives in one tenant while the orgs they work in are a set, so keying
-		// this on the home org alone refused an org's own admin the org they administer
-		// — which is what made a second org invisible in every console.
 		if v == Read {
-			return p.MemberOf(e.Name)
+			return evalMemberOf(pOrg, pAdmin, pSudo, pMachine, pApp, orgs, e.Name)
 		}
-		return p.AdminOf(e.Name)
+		return evalAdminOf(pOrg, pAdmin, pSudo, pMachine, pApp, orgs, e.Name)
 	}
-	// A confidential client's authority is its capability allowlist and nothing else
-	// — never platform sudo, never org admin; an unmapped kind or unset allowlist
-	// denies.
-	//
-	// A capability is a WRITE authority that reaches across tenants — minting a key
-	// on another principal's behalf, moving an onboarding user into the org just
-	// created for it. It does NOT grant reading a NAMED row of another tenant: a mint
-	// capability writes a key, it does not read another tenant's. So a named read is
-	// pinned to the tenant the app SERVES, while a write is not. A read that names no
-	// row (e.Name == "") is a collection, whose tenant the list handler decides from
-	// the same served org (principal.Scope) — the pin belongs on the row, not the
-	// list, so this admits the collection and pins the item.
-	if p.App != nil {
-		if v == Read && e.Name != "" && e.Owner != p.Org {
+	if pApp != nil {
+		if v == Read && e.Name != "" && e.Owner != pOrg {
 			return false
 		}
-		return p.Holds(capFor(e.Kind), env)
+		return holdsApp(pApp, capFor(e.Kind), env)
 	}
-	// A person READS the projects and workspaces of every org they belong to.
-	//
-	// The tenant rule below admits a non-admin person exactly ONE entity — their own
-	// user row — so without this a plain member cannot list the projects of their own
-	// org, never mind a second one. Belonging is the authority here, and belonging is
-	// a SET: an account lives in one tenant while the orgs someone works in are many,
-	// so keying the read on the home org would also empty the console's switcher for
-	// every member of an org they do not live in.
-	//
-	// Read only, and only these two kinds. A project is created, renamed and deleted
-	// by the org's admin, whom AdminOf admits below; widening the verb would let
-	// anyone ever added to an org delete its projects. Widening the kinds would reach
-	// users, certs and applications, which belonging does not entitle you to see.
-	// MemberOf refuses an empty owner, so an unscoped read cannot slip through.
-	if v == Read && (e.Kind == "projects" || e.Kind == "workspaces") && p.MemberOf(e.Owner) {
+	if v == Read && (e.Kind == "projects" || e.Kind == "workspaces") && evalMemberOf(pOrg, pAdmin, pSudo, pMachine, pApp, orgs, e.Owner) {
 		return true
 	}
 	if e.Owner == "" {
 		return false
 	}
-	// An org's admin runs the rows it owns, whichever org their account lives in.
-	// Asking only the home org's flag made every admin by membership a stranger to
-	// the org they administer: the founder of an org they joined from a personal
-	// account could not read its roster or its invitations.
-	if p.AdminOf(e.Owner) {
+	if evalAdminOf(pOrg, pAdmin, pSudo, pMachine, pApp, orgs, e.Owner) {
 		return true
 	}
-	return v == Read && e.Kind == "users" && e.Owner == p.Org && e.Name != "" && e.Name == p.User
+	return v == Read && e.Kind == "users" && e.Owner == pOrg && e.Name != "" && e.Name == pUser
 }
 
 // Principal projects verified claims onto the decision's input — the ONE place a
@@ -493,13 +485,31 @@ func (c *Claims) Principal() *Principal {
 }
 
 // Holds reports whether these claims hold capability cap.
-func (c *Claims) Holds(cap Cap, env Env) bool { return c.Principal().Holds(cap, env) }
+func (c *Claims) Holds(cap Cap, env Env) bool {
+	if c == nil {
+		return false
+	}
+	return holdsApp(c.App, cap, env)
+}
 
 // BoundTo reports whether the confidential client these claims authenticated as is
 // bound to org by the <org>-<app> naming convention.
-func (c *Claims) BoundTo(org string) bool { return c.Principal().BoundTo(org) }
+func (c *Claims) BoundTo(org string) bool {
+	if c == nil {
+		return false
+	}
+	return boundToApp(c.App, org)
+}
 
 // CanEntity reports whether these claims may v on the addressed registry row.
 func (c *Claims) CanEntity(v Verb, e Entity, env Env) bool {
-	return c.Principal().CanEntity(v, e, env)
+	if c == nil {
+		return false
+	}
+	person := !c.Machine()
+	org := c.Owner
+	if person {
+		org = c.Home()
+	}
+	return evalCanEntity(org, c.Username(), person && c.IsAdmin, c.Sudo(), !person, c.App, orgLookup{s: c.Orgs}, v, e, env)
 }
