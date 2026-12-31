@@ -25,7 +25,7 @@ func BenchmarkServeCheck(b *testing.B) {
 
 	b.ReportAllocs()
 	for b.Loop() {
-		req, err := http.NewRequest(http.MethodPost, "/v1/authz/check", bytes.NewReader(payload))
+		req, err := http.NewRequest(http.MethodPost, "/v1/iam/authz/check", bytes.NewReader(payload))
 		if err != nil {
 			b.Fatal(err)
 		}

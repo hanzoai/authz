@@ -2,7 +2,7 @@
 // what, where, answered allow or deny.
 //
 // That opening sentence is what hanzoai/cloud publishes as the description of
-// /v1/authz — it reads this comment rather than keeping a second copy of it — so
+// /v1/iam/authz — it reads this comment rather than keeping a second copy of it — so
 // the sentence is addressed to a reader of the API reference, and the rest of
 // this file to whoever edits it.
 //
@@ -22,7 +22,7 @@ import (
 	"zap-proto.io/zip"
 )
 
-// Mount registers /v1/authz/* on the shared cloud app (HIP-0106).
+// Mount registers /v1/iam/authz/* on the shared cloud app (HIP-0106).
 //
 // It takes only the canonical logger — the surface has no other dependency on the
 // host, so this stays a standalone module and cloud's composition root adapts its
@@ -48,20 +48,17 @@ type checkResp struct {
 func Use(app *zip.App, logger luxlog.Logger) error {
 	logger = logger.New("subsystem", "authz")
 
-	app.Raw(http.MethodGet, "/v1/authz/health", func(c *zip.Ctx) error {
+	app.Raw(http.MethodGet, "/v1/iam/authz/health", func(c *zip.Ctx) error {
 		return c.JSON(http.StatusOK, healthResp{Status: "ok", Service: "authz"})
 	})
-	app.Raw(http.MethodGet, "/v1/authz/readyz", func(c *zip.Ctx) error {
-		return c.JSON(http.StatusOK, healthResp{Status: "ready", Service: "authz"})
-	})
 
-	// POST /v1/authz/check — {subject, verb, path, grants} -> {allow}.
+	// POST /v1/iam/authz/check — {subject, verb, path, grants} -> {allow}.
 	//
 	// The caller's own org scopes the question: every grant is read at or below it,
 	// so one tenant can never have a decision made for it in another tenant's request.
 	// An unauthenticated request carries no org and is refused rather than decided
 	// against an empty scope.
-	app.Raw(http.MethodPost, "/v1/authz/check", func(c *zip.Ctx) error {
+	app.Raw(http.MethodPost, "/v1/iam/authz/check", func(c *zip.Ctx) error {
 		org := c.Org()
 		if org == "" || authz.HasUnsafeRune(org) {
 			return zip.ErrUnauthorized("missing X-Org-Id")

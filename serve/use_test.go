@@ -1,6 +1,6 @@
 package serve_test
 
-// The /v1/authz surface is the network edge of the access decision: every
+// The /v1/iam/authz surface is the network edge of the access decision: every
 // cross-tenant refusal and every fail-closed branch lives here and had no
 // tests. These exercise the mounted routes end to end through zip's in-process
 // test transport, the way the gateway calls them.
@@ -27,11 +27,11 @@ func mounted(t *testing.T) *zip.App {
 	return app
 }
 
-// check posts body to /v1/authz/check with the caller's org header set the way
+// check posts body to /v1/iam/authz/check with the caller's org header set the way
 // the gateway writes it, and returns the status and decoded response.
 func check(t *testing.T, app *zip.App, org, body string) (int, map[string]any) {
 	t.Helper()
-	req, err := http.NewRequest(http.MethodPost, "/v1/authz/check", bytes.NewBufferString(body))
+	req, err := http.NewRequest(http.MethodPost, "/v1/iam/authz/check", bytes.NewBufferString(body))
 	if err != nil {
 		t.Fatalf("request: %v", err)
 	}
@@ -67,7 +67,7 @@ func body(subject, verb, path string, grants ...map[string]any) string {
 
 func TestHealth(t *testing.T) {
 	app := mounted(t)
-	req, _ := http.NewRequest(http.MethodGet, "/v1/authz/health", nil)
+	req, _ := http.NewRequest(http.MethodGet, "/v1/iam/authz/health", nil)
 	resp, err := app.Test(req)
 	if err != nil {
 		t.Fatalf("round trip: %v", err)
